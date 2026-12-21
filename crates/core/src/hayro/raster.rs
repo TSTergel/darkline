@@ -70,7 +70,9 @@ const RECENT_PAGES: usize = 2;
 /// Page `i` to interpret: a detached copy, as text extraction uses, since the shared page keeps
 /// its decoded content stream for good (a grid flung through 17,000 pages held them all). The
 /// cache keeps the last few, so one page's renders on a thread (its preview, its display list,
-/// direct tiles) decode it once; the cache itself goes every `RENDERS_PER_CACHE` renders.
+/// direct tiles) decode it once; the cache itself goes every `RENDERS_PER_CACHE` renders. A page
+/// decoded anew starts a generation of fonts: the cache keeps those of the pages it drew last,
+/// not of every page (500 distinct Type 3 fonts a page held 590 MB a thread after 16 pages).
 fn page<'a>(pdf: &'a Pdf, cache: &RenderCache<'a>, i: usize) -> Option<std::rc::Rc<hayro_interpret::hayro_syntax::page::Page<'a>>> {
     let mut recent = cache.pages.borrow_mut();
     if let Some(k) = recent.iter().position(|(p, _)| *p == i) {
@@ -80,6 +82,7 @@ fn page<'a>(pdf: &'a Pdf, cache: &RenderCache<'a>, i: usize) -> Option<std::rc::
         return Some(page);
     }
     let page = std::rc::Rc::new(pdf.pages().get(i)?.detached());
+    cache.interpreter_cache.age_fonts();
     if recent.len() >= RECENT_PAGES {
         recent.remove(0);
     }
@@ -114,6 +117,17 @@ impl ThreadCaches {
         // A render that panicked has had its slot dropped (`guarded`); the rest are sound.
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// The slots unless their thread is rendering now. Poisoned as `slots` is, sound: a render
+    /// that stopped (`StopRender`, a cancel or the drawing budget) unwinds out of `with_cache`
+    /// holding the lock, and every trim then skipped that thread for good, with what it cached.
+    fn try_slots(&self) -> Option<std::sync::MutexGuard<'_, Vec<Slot>>> {
+        match self.slots.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 /// Trims so far (`trim_caches`).
@@ -138,18 +152,39 @@ thread_local! {
 /// Drop this thread's render caches of documents that have been closed: each holds the whole
 /// parsed document (page tree, decoded content streams, fonts, glyph bitmaps). And the open
 /// ones' pages decoded last (`page`, ~20 MB of content streams on a map, on every thread): tiles
-/// replay display lists, so a page is decoded again only for a new one. Threads that render call
-/// it when they go idle; a closed document is otherwise kept until the thread renders again.
+/// replay display lists, so a page is decoded again only for a new one. Their fonts with them,
+/// as they're built again from the font programs kept: every idle worker held the fonts of the
+/// pages it drew last, 386 MB across the list recorders after a pass over 500 distinct Type 3
+/// fonts a page. Threads that render call it when they go idle; a closed document is otherwise
+/// kept until the thread renders again.
 pub fn trim_thread_caches() {
     super::render::trim_replayed_glyphs();
     let _ = CACHES.try_with(|c| {
-        if let Ok(mut slots) = c.slots.try_lock() {
+        if let Some(mut slots) = c.try_slots() {
             slots.retain(|s| s.alive.strong_count() > 0);
             for s in slots.iter() {
-                s.cached.with_dependent(|_, cache| cache.pages.borrow_mut().clear());
+                s.cached.with_dependent(|_, cache| {
+                    cache.pages.borrow_mut().clear();
+                    cache.interpreter_cache.clear_fonts();
+                });
             }
         }
     });
+}
+
+/// Drop every thread's render cache of document `id`, whose backend is going: each holds the whole
+/// parsed document (and its file's mapping) and what its pages decoded. A thread rendering now
+/// drops it as its next render starts or when it goes idle. Threads trimmed only for themselves,
+/// so the tile workers, woken by the closed tab while the tab still held the document, slept on
+/// with it until the next render, and the recent files' thumbnailer never let go: 1.2 GB of a
+/// closed tab's caches stayed.
+pub(super) fn forget_caches(id: u64) {
+    let threads: Vec<Arc<ThreadCaches>> = threads().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+    for t in threads {
+        if let Some(mut slots) = t.try_slots() {
+            slots.retain(|s| s.id != id);
+        }
+    }
 }
 
 /// Let go of what rendering keeps between renders, for memory pressure (the mobile apps' trim),
@@ -166,7 +201,7 @@ pub fn trim_caches(all: bool) {
     let threads: Vec<Arc<ThreadCaches>> = threads().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for t in threads {
         // A thread rendering now holds its lock; it catches up as its next render starts.
-        if let Ok(mut slots) = t.slots.try_lock() {
+        if let Some(mut slots) = t.try_slots() {
             if all {
                 slots.clear();
                 t.trimmed.store(trims, Ordering::Relaxed);

@@ -33,7 +33,7 @@ pub(super) struct Recents {
     list: Vec<RecentFile>,
     // The local copy also lets the embedded view work with browser storage disabled.
     cache: HashMap<String, Document>,
-    active: Option<String>,
+    pub(super) active: Option<String>,
     changes: VecDeque<RecentChange>,
     last_write: u64,
     cleared: bool,
@@ -58,6 +58,14 @@ impl Recents {
 impl MobileView {
     pub fn recent_files(&self) -> &[RecentFile] {
         &self.recents.list
+    }
+
+    /// What Home lists: frozen while it stays up over an opening document.
+    pub(super) fn home_recents(&self) -> &[RecentFile] {
+        match &self.opening {
+            Some(shown) if self.doc.is_some() => shown,
+            _ => &self.recents.list,
+        }
     }
 
     pub fn take_recent_change(&mut self) -> Option<RecentChange> {

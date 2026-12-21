@@ -706,16 +706,29 @@ fn one_header(mut rows: Vec<Vec<String>>, header_rows: usize) -> Vec<Vec<String>
 
 /// Page-level bounds passed into table scans.
 struct Scan<'a> {
+    auto: bool,
     page_w: f32,
     cancel: &'a CancelToken,
     scan_ops: &'a mut usize,
 }
 
+/// A two-rule hybrid candidate held back until every other ruled table has claimed its words,
+/// so the aligned-table probe runs against the final free-word set rather than a mid-loop snapshot.
+struct Deferred {
+    mine: Vec<usize>,
+    top: f32,
+    bottom: f32,
+    region: Rect,
+    enclosed_rows: Vec<Vec<String>>,
+    found: Found,
+}
+
 /// Tables between horizontal rules of one width (booktabs' top, middle and bottom rules).
-fn hybrid(hs: &[Seg], h_used: &[bool], words: &[Word], code: &[bool], used: &mut [bool], out: &mut Vec<Found>, scan: &mut Scan<'_>) -> Result<()> {
+fn hybrid(hs: &[Seg], h_used: &[bool], words: &[Word], code: &[bool], used: &mut [bool], out: &mut Vec<Found>, scan: &mut Scan<'_>) -> Result<Vec<Deferred>> {
     let mut free: Vec<Seg> = hs.iter().zip(h_used).filter(|(s, u)| !**u && s.b - s.a >= 60.0).map(|(s, _)| *s).collect();
     free.sort_by(|a, b| a.at.total_cmp(&b.at));
     let mut taken = vec![false; free.len()];
+    let mut deferred = Vec::new();
     for i in 0..free.len() {
         if taken[i] {
             continue;
@@ -858,6 +871,12 @@ fn hybrid(hs: &[Seg], h_used: &[bool], words: &[Word], code: &[bool], used: &mut
             }
             continue;
         }
+        // Two rules may enclose only the middle of a table. Hold this candidate until all other
+        // ruled tables have claimed their words, then compare against the aligned pass on the
+        // final free-word set so no later `used` change can drop this table silently.
+        let defer_rows = (scan.auto && run.len() == 2 && !captioned && filled == grid_rows.len()
+            && words.len() >= mine.len() + 2 * cols.len())
+            .then(|| grid_rows.clone());
         // A label centred down a band of rows between two rules (attention's "(A)" beside its four)
         // is the band's: its first row's, where its group starts.
         let mut grid_rows = grid_rows;
@@ -925,9 +944,6 @@ fn hybrid(hs: &[Seg], h_used: &[bool], words: &[Word], code: &[bool], used: &mut
         for &j in &run {
             taken[j] = true;
         }
-        for k in mine {
-            used[k] = true;
-        }
         // Its header rows read as one; a header cell over the columns its text reaches, a band's
         // label down the band's rows.
         let flat = if header_rows > 1 && grid_rows.len() > header_rows { header_rows - 1 } else { 0 };
@@ -941,9 +957,17 @@ fn hybrid(hs: &[Seg], h_used: &[bool], words: &[Word], code: &[bool], used: &mut
         let mut spans = header_spans(&grid_rows[0], &extent, &starts, 0.5 * size);
         spans.extend(bands.iter().map(|&(i, n)| CellSpan { row: i - flat, col: 0, rows: n, cols: 1 }));
         spans.extend(across.iter().map(|&(r, c, n)| CellSpan { row: r - flat, col: c, rows: 1, cols: n }));
-        out.push(Found { bbox: region, rows: grid_rows, header_rows: 1, method: TableMethod::Hybrid, order: None, cols: Vec::new(), spans, widths: Vec::new(), chars: Vec::new() });
+        let found = Found { bbox: region, rows: grid_rows, header_rows: 1, method: TableMethod::Hybrid, order: None, cols: Vec::new(), spans, widths: Vec::new(), chars: Vec::new() };
+        if let Some(enclosed_rows) = defer_rows {
+            deferred.push(Deferred { mine, top, bottom, region, enclosed_rows, found });
+        } else {
+            for k in mine {
+                used[k] = true;
+            }
+            out.push(found);
+        }
     }
-    Ok(())
+    Ok(deferred)
 }
 
 /// A header row's columns: one from each phrase's start (words closer than half their height
@@ -1037,7 +1061,7 @@ fn run_on<'a>(cols: &[(f32, f32)], region: &Rect, end: Option<f32>, hs: &[Seg], 
 }
 
 /// Borderless tables: three rows or more that split into short cells at the same places.
-fn stream(tp: &TextPage, words: &[Word], used: &mut [bool], out: &mut Vec<Found>) {
+fn stream(hs: &[Seg], words: &[Word], used: &mut [bool], out: &mut Vec<Found>) {
     let free: Vec<&Word> = words.iter().enumerate().filter(|(k, _)| !used[*k]).map(|(_, w)| w).collect();
     if free.is_empty() {
         return;
@@ -1067,6 +1091,7 @@ fn stream(tp: &TextPage, words: &[Word], used: &mut [bool], out: &mut Vec<Found>
         .map(|r| (r.iter().map(|w| w.bbox.y0).fold(f32::MAX, f32::min), r.iter().map(|w| w.bbox.y1).fold(f32::MIN, f32::max)))
         .collect();
     let tabular = |c: &Vec<(f32, f32, String)>| c.len() >= 2 && c.iter().map(|x| x.2.chars().count()).sum::<usize>() / c.len() <= 28 && !c.iter().any(|x| x.2.contains("..") || x.2.contains(". ."));
+    let figure = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).count() * 2 > s.chars().filter(|c| !c.is_whitespace()).count().max(1);
     let mut i = 0;
     while i < rows.len() {
         if !tabular(&cells[i]) {
@@ -1089,11 +1114,78 @@ fn stream(tp: &TextPage, words: &[Word], used: &mut [bool], out: &mut Vec<Found>
         let mut starts: Vec<f32> = cells[i][1..].iter().take(32).map(|c| c.0).collect();
         let mut col_spans: Vec<(f32, f32)> = cells[i].iter().take(32).map(|c| (c.0, c.1)).collect();
         let col_matches = |s: &(f32, f32), x0: f32, x1: f32| (x0 <= s.1 + 0.5 * gap && x1 >= s.0 - 0.5 * gap) || (x0 - s.0).abs() < gap * 1.5;
+        let mut first_body_rule_pitch: Option<f32> = None;
         let mut pitches: Vec<f32> = Vec::new();
         let mut groups: Vec<usize> = Vec::new();
         let mut wrapped: Vec<usize> = Vec::new();
         let (mut j, mut end) = (i + 1, i + 1);
         while j < rows.len() {
+            // A horizontal divider rule spanning the table's width ends the run, except a tight
+            // underline directly below a header row. A large vertical gap relative to font size
+            // (and row pitch, when known) also separates distinct page blocks (e.g. chart ticks
+            // above a table) while keeping irregular intra-table spacing intact.
+            let gap_y = row_y[j].0 - row_y[j - 1].1;
+            let pitch = row_y[j].0 - row_y[j - 1].0;
+            let ref_pitch = if !pitches.is_empty() {
+                Some(median(pitches.clone()).max(size))
+            } else if j + 1 < rows.len() && tabular(&cells[j]) && tabular(&cells[j + 1]) {
+                let next_p = row_y[j + 1].0 - row_y[j].0;
+                (next_p > 0.0).then(|| next_p.max(size))
+            } else {
+                None
+            };
+            let table_x0 = col_spans.first().map_or(f32::MAX, |s| s.0);
+            let table_x1 = col_spans.last().map_or(f32::MIN, |s| s.1);
+            let span_w = (table_x1 - table_x0).max(1.0);
+            let lo = hs.partition_point(|h| h.at <= row_y[j - 1].1);
+            let has_rule = hs[lo..]
+                .iter()
+                .take_while(|h| h.at < row_y[j].0)
+                .any(|h| h.b.min(table_x1) - h.a.max(table_x0) >= 0.7 * span_w);
+            let row_fills_cols = |r: usize| {
+                tabular(&cells[r])
+                    && cells[r].len() == col_spans.len()
+                    && col_spans.len() <= 32
+                    && {
+                        let mut hit = 0u32;
+                        cells[r].iter().all(|&(x0, x1, _)| {
+                            col_spans.iter().enumerate().any(|(k, s)| {
+                                if (hit & (1u32 << k)) == 0 && col_matches(s, x0, x1) {
+                                    hit |= 1u32 << k;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                    }
+            };
+            let header_rule = j == i + 1
+                && gap_y <= 1.8 * size
+                && ref_pitch.is_none_or(|rp| pitch <= rp * 2.0)
+                && (cells[i].iter().all(|c| !figure(&c.2))
+                    || (cells[i].iter().any(|c| !figure(&c.2))
+                        && row_fills_cols(j)
+                        && cells[j].iter().any(|c| figure(&c.2))));
+            // Two body rules may enclose the last rows of a section. Across a second
+            // body divider, allow half a line over body pitch or the first divider's
+            // own pitch (so identically padded subtotal + total rules stay in the table).
+            // A header underline doesn't count, so a spaced total below the body still belongs.
+            let total_rule = j > i + 1
+                && gap_y <= 1.8 * size
+                && ref_pitch.is_none_or(|rp| {
+                    pitch <= rp * 1.8
+                        && first_body_rule_pitch.is_none_or(|fp| pitch <= fp.max(rp + 0.5 * size))
+                })
+                && row_fills_cols(j)
+                && cells[j].iter().any(|c| figure(&c.2));
+            let big_gap = gap_y > 3.5 * size || ref_pitch.is_some_and(|rp| gap_y > 2.5 * size && pitch > rp * 2.5);
+            if (has_rule && !header_rule && !total_rule) || big_gap {
+                break;
+            }
+            if has_rule && !header_rule && first_body_rule_pitch.is_none() {
+                first_body_rule_pitch = Some(pitch);
+            }
             if tabular(&cells[j]) {
                 for c in &cells[j][1..] {
                     if starts.len() < 32 && !starts.iter().any(|&s| (s - c.0).abs() < 0.25 * gap) {
@@ -1209,7 +1301,6 @@ fn stream(tp: &TextPage, words: &[Word], used: &mut [bool], out: &mut Vec<Found>
         // Or a header over one row (a VAT breakdown with one rate): three headings or more (a few
         // words each, no sentence: not a diagram's labels), no figures, over a row with figures in
         // two cells.
-        let figure = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).count() * 2 > s.chars().filter(|c| !c.is_whitespace()).count().max(1);
         let heading = |s: &str| !figure(s) && s.split_whitespace().count() <= 4 && !s.trim_end().ends_with('.');
         let head_and_row = keyed.len() == 2 && cells[keyed[0]].len() >= 3 && cells[keyed[0]].iter().all(|c| heading(&c.2)) && cells[keyed[1]].iter().filter(|c| figure(&c.2)).count() >= 2;
         if keyed.len() >= 3 || head_and_row {
@@ -1344,7 +1435,6 @@ fn stream(tp: &TextPage, words: &[Word], used: &mut [bool], out: &mut Vec<Found>
                 for w in &mine {
                     used[w.idx] = true;
                 }
-                let _ = tp;
                 // The header's cells' extents, each by the column nearest it.
                 let mut extent: Vec<Option<(f32, f32)>> = vec![None; anchors.len()];
                 for (x, x1, _) in &cells[keyed[0]] {
@@ -1476,16 +1566,22 @@ pub(crate) fn find(tp: &TextPage, rules: &[Rect], mode: Tables, code: &[bool], c
     let words = words(tp);
     let mut used = vec![false; words.len()];
     let mut out = Vec::new();
-    if matches!(mode, Tables::Auto | Tables::Lattice) && !rules.is_empty() {
+    let mut deferred = Vec::new();
+    let hs = if !rules.is_empty() {
         let boxes = checkboxes(rules, cancel, scan_ops)?;
         // Drop non-finite rule rectangles before clustering/merging (T14-001/T14-002 guard).
         let rules: Vec<Rect> = rules.iter().enumerate().filter(|(k, r)| !boxes.contains(k) && finite_rect(r)).map(|(_, r)| *r).collect();
         let hs = merge(rules.iter().filter(|r| r.width() >= r.height()).map(|r| Seg { at: (r.y0 + r.y1) / 2.0, a: r.x0, b: r.x1 }).collect());
-        let vs = merge(rules.iter().filter(|r| r.width() < r.height()).map(|r| Seg { at: (r.x0 + r.x1) / 2.0, a: r.y0, b: r.y1 }).collect());
-        let h_used = lattice(&hs, &vs, &words, &mut used, &mut out, cancel, scan_ops)?;
-        ruled_heads(&hs, &words, &mut used, &mut out);
-        hybrid(&hs, &h_used, &words, code, &mut used, &mut out, &mut Scan { page_w: tp.size.w, cancel, scan_ops })?;
-    }
+        if matches!(mode, Tables::Auto | Tables::Lattice) {
+            let vs = merge(rules.iter().filter(|r| r.width() < r.height()).map(|r| Seg { at: (r.x0 + r.x1) / 2.0, a: r.y0, b: r.y1 }).collect());
+            let h_used = lattice(&hs, &vs, &words, &mut used, &mut out, cancel, scan_ops)?;
+            ruled_heads(&hs, &words, &mut used, &mut out);
+            deferred = hybrid(&hs, &h_used, &words, code, &mut used, &mut out, &mut Scan { auto: mode == Tables::Auto, page_w: tp.size.w, cancel, scan_ops })?;
+        }
+        hs
+    } else {
+        Vec::new()
+    };
     let mut code_words = vec![false; words.len()];
     if matches!(mode, Tables::Auto | Tables::Stream) {
         for (k, w) in words.iter().enumerate() {
@@ -1494,8 +1590,50 @@ pub(crate) fn find(tp: &TextPage, rules: &[Rect], mode: Tables, code: &[bool], c
                 code_words[k] = true;
             }
         }
-        stream(tp, &words, &mut used, &mut out);
-        *scan_ops = scan_ops.saturating_add(words.len());
+        let enclosed = |d: &Deferred, tables: &[Found]| {
+            tables.iter().any(|t| {
+                t.bbox.y0 < d.top
+                    && t.bbox.y1 > d.bottom
+                    && t.bbox.x0 >= d.region.x0
+                    && t.bbox.x1 <= d.region.x1
+                    && t.rows.len() >= d.enclosed_rows.len() + 2
+                    && t.rows[1..t.rows.len() - 1]
+                        .windows(d.enclosed_rows.len())
+                        .any(|window| window == d.enclosed_rows)
+            })
+        };
+        if deferred.is_empty() {
+            stream(&hs, &words, &mut used, &mut out);
+            *scan_ops = scan_ops.saturating_add(words.len());
+        } else {
+            loop {
+                let mut probe_used = used.clone();
+                let mut probe_tables = Vec::new();
+                stream(&hs, &words, &mut probe_used, &mut probe_tables);
+                *scan_ops = scan_ops.saturating_add(words.len());
+                let mut committed = false;
+                let mut kept = Vec::new();
+                for d in deferred {
+                    if !enclosed(&d, &probe_tables) {
+                        if d.mine.iter().all(|&k| !used[k]) {
+                            for k in d.mine {
+                                used[k] = true;
+                            }
+                            out.push(d.found);
+                            committed = true;
+                        }
+                    } else {
+                        kept.push(d);
+                    }
+                }
+                deferred = kept;
+                if !committed {
+                    used = probe_used;
+                    out.extend(probe_tables);
+                    break;
+                }
+            }
+        }
     }
     // Each word a cell holds, by the table whose box holds it: every character in one cell or in
     // the flow, never both (a line across a table's edge gave its words to the cells and stayed a

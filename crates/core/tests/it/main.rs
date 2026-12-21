@@ -1,17 +1,27 @@
 //! reader-core's integration tests: the OCR cache's security guards (H-5), a file truncated
 //! underneath (L-5), the OCR text layer, pages read in any order or in parallel being the same
 //! pages (a real bug, 4bbddbaa), the static look of media annotations, remote `/GoToR` security
-//! guards, hostile-file / allocation / decode limits, and CJK text and JPX opacity bugs from
-//! pdf.js's test files.
+//! guards, hostile-file / allocation / decode limits, CJK text and JPX opacity bugs from
+//! pdf.js's test files, knockout groups, text clips and repeated soft-masked images from them
+//! (#463, #465, #468), non-embedded fonts drawn in another's place (#477), fonts whose text
+//! or glyphs were lost or wrong, and vertical text, from pdf.js's test files (#458 to #462, #467),
+//! a line a tiny space broke (#564), distinct Type 3 fonts kept page after page (#549), and a
+//! sampled shading's edge pixels.
 
 mod actions;
 mod cjk_and_jpx;
+mod fonts_text;
+mod form_appearance;
 mod gotor_security;
+mod knockout_and_clips;
 mod limits;
 mod media;
 mod media_appearance;
 mod ocr_cache;
 mod ocr_merge;
 mod page_order;
+mod shading;
+mod substitute_fonts;
+mod syntax_brotli_and_encrypted_xref;
 mod transition;
 mod truncated;

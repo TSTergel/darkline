@@ -20,6 +20,12 @@ enum Title {
     Tab(u8),
     /// Theme colour n (0: Auto; `theme_color`).
     Colour(u8),
+    /// Switch the tab strip between the top and the side.
+    Vertical,
+    /// Collapse or expand the vertical tab rail.
+    TabRail,
+    /// Collapse or expand the current tab's group.
+    TabGroup,
 }
 
 /// What a build can do that another can't (Cargo.toml's features, and the browser). A command
@@ -108,6 +114,15 @@ pub struct Command {
 
 fn item(menu: &'static str, title: Msg, keys: Keys, action: fn(&mut App, &mut Tx)) -> Command {
     Command { keys, ..plain(menu, title, action) }
+}
+
+/// A command whose title changes with the window's state.
+fn dynamic(menu: &'static str, title: Title, action: fn(&mut App, &mut Tx)) -> Command {
+    Command { title, ..plain(menu, Msg::EMPTY, action) }
+}
+
+fn dynamic_item(menu: &'static str, title: Title, keys: Keys, action: fn(&mut App, &mut Tx)) -> Command {
+    Command { keys, ..dynamic(menu, title, action) }
 }
 
 fn plain(menu: &'static str, title: Msg, action: fn(&mut App, &mut Tx)) -> Command {
@@ -286,7 +301,22 @@ impl Command {
             Title::Msg(m) if m == msg::CHECK_FOR_UPDATES => crate::updater::view::menu_title(),
             // On a Google Drive file's tab in the browser, Save (Drive) and Download… (src/drive).
             Title::Msg(m) => drive_title(m).unwrap_or_else(|| m.text()),
+            Title::Vertical => msg::SWITCH_VERTICAL_TABS.text(),
+            Title::TabRail => msg::COLLAPSE_TAB_RAIL.text(),
+            Title::TabGroup => msg::COLLAPSE_TAB_GROUP.text(),
             Title::Tab(_) | Title::Colour(_) => "",
+        }
+    }
+    /// Its title in `s`: the tabs, rail and group commands say what picking them does now.
+    pub fn title_for(&self, s: &App) -> &'static str {
+        match self.title {
+            Title::Vertical if s.tab_layout.vertical => msg::SWITCH_HORIZONTAL_TABS.text(),
+            Title::Vertical => msg::SWITCH_VERTICAL_TABS.text(),
+            Title::TabRail if s.tab_layout.pinned => msg::COLLAPSE_TAB_RAIL.text(),
+            Title::TabRail => msg::EXPAND_TAB_RAIL.text(),
+            Title::TabGroup if current_group_collapsed(s) => msg::EXPAND_TAB_GROUP.text(),
+            Title::TabGroup => msg::COLLAPSE_TAB_GROUP.text(),
+            _ => self.title(),
         }
     }
     /// What Settings, the palette and tooltips call it, without the menu's ellipsis.
@@ -295,8 +325,16 @@ impl Command {
             (Some(l), _) => l.text().to_string(),
             (None, Title::Tab(n)) => t::show_tab_n(n),
             (None, Title::Colour(n)) => t::theme_colour_named(crate::theme_color::name(n.into())),
+            (None, Title::Vertical | Title::TabRail | Title::TabGroup) => self.title().trim_end_matches('…').trim_end().to_string(),
             // German sets a space before it ("Signieren …").
             (None, Title::Msg(_)) => self.title().trim_end_matches('…').trim_end().to_string(),
+        }
+    }
+    /// Its name in `s`, for titles that change with the window's state.
+    pub fn name_for(&self, s: &App) -> String {
+        match self.title {
+            Title::Vertical | Title::TabRail | Title::TabGroup if self.long.is_none() => self.title_for(s).trim_end_matches('…').trim_end().to_string(),
+            _ => self.name(),
         }
     }
     pub fn id(&self) -> &'static str {
@@ -401,6 +439,10 @@ impl Command {
     fn sub_(self, sub: Msg, long: Msg) -> Self {
         Self { sub: Some(sub), long: Some(long), ..self }
     }
+    /// In submenu `sub`, keeping its own name instead of the submenu's.
+    fn sub_only(self, sub: Msg) -> Self {
+        Self { sub: Some(sub), ..self }
+    }
     fn needs(self, needs: Needs) -> Self {
         Self { needs: Some(needs), ..self }
     }
@@ -425,6 +467,7 @@ pub fn all() -> &'static [Command] {
                 (Some((id, _)), _, _) => id,
                 (None, Some(sub), Title::Msg(m)) => Box::leak(slug(&format!("{} {}", sub.english(), m.english())).into_boxed_str()),
                 (None, None, Title::Msg(m)) => Box::leak(slug(m.english()).into_boxed_str()),
+                (_, _, Title::Vertical | Title::TabRail | Title::TabGroup) => unreachable!("dynamic commands name their ids"),
                 (_, _, Title::Tab(n)) => Box::leak(format!("show-tab-{n}").into_boxed_str()),
                 (_, _, Title::Colour(n)) => Box::leak(format!("theme-colour-{}", crate::theme_color::id(n.into())).into_boxed_str()),
             };
@@ -625,6 +668,17 @@ fn on_pages(s: &App) -> bool {
 /// A line's scroll by the arrows.
 const LINE: f32 = 48.0;
 
+/// The active tab's group id, when that group exists.
+fn current_group(s: &App) -> Option<u64> {
+    let group = s.tab()?.group?;
+    s.tab_groups.iter().any(|g| g.id == group).then_some(group)
+}
+
+/// Whether the active tab's group is collapsed.
+fn current_group_collapsed(s: &App) -> bool {
+    current_group(s).and_then(|id| s.tab_groups.iter().find(|g| g.id == id)).is_some_and(|g| g.collapsed)
+}
+
 fn table() -> Vec<Command> {
     use Layer::*;
     #[allow(unused_mut)]
@@ -686,13 +740,21 @@ fn table() -> Vec<Command> {
         item("File", msg::SHORTCUTS_TITLE, per("", "ctrl+shift+slash", "ctrl+shift+slash"), crate::settings::open_shortcuts).app_menu_().always_(),
         separator("File").app_menu_(),
         // macOS: the app menu's own ⌘Q; Windows: Alt+F4, the window's.
-        item("File", if cfg!(target_os = "windows") { msg::EXIT } else { msg::QUIT }, per("", "", "ctrl+q"), |_, tx| tx.quit()).popup_only_().always_().system_(per("cmd+q", "alt+f4", "")).needs(Needs::Quit),
+        item("File", if cfg!(target_os = "windows") { msg::EXIT } else { msg::QUIT }, per("", "", "ctrl+q"), |_, tx| tx.request_quit()).popup_only_().always_().system_(per("cmd+q", "alt+f4", "")).needs(Needs::Quit),
         item("Edit", msg::UNDO, same("mod+z"), |s, _| crate::edit::undo(s)).popup_only_().when(crate::edit::can_undo),
         // Off macOS both redo chords word-processors give it work (Ctrl+Y as Word's and
         // Notepad's, Ctrl+Shift+Z as most editors'); macOS keeps ⇧⌘Z alone.
         item("Edit", msg::REDO, per("mod+shift+z", "ctrl+y, ctrl+shift+z", "ctrl+y, ctrl+shift+z"), |s, _| crate::edit::redo(s)).popup_only_().when(crate::edit::can_redo),
         separator("Edit").popup_only_(),
         item("Edit", msg::COPY, same("mod+c"), |s, _| s.copy()).popup_only_().when(copies_pages),
+        // An image on the page in view (edit/picture.rs). ⌘V reads the clipboard on purpose, so an
+        // image kept here pastes even when the system's clipboard reads back nothing; the browser
+        // serves ⌘V with its own paste event instead (Rune's root paste: no permission prompt). A
+        // focused field takes ⌘V first either way.
+        #[cfg(not(target_arch = "wasm32"))]
+        item("Edit", msg::PASTE, same("mod+v"), crate::edit::picture::paste_command).popup_only_().when(crate::edit::picture::pastes),
+        #[cfg(target_arch = "wasm32")]
+        plain("Edit", msg::PASTE, crate::edit::picture::paste_command).popup_only_().system_(same("mod+v")).when(crate::edit::picture::pastes),
         item("Edit", msg::COPY_AS_MARKDOWN, per("mod+alt+c", "ctrl+shift+c", "ctrl+shift+c"), copy_markdown).after_("copy:").when(|s| copies_pages(s) || crate::reading::copy::selected(s).is_some()).doc(),
         item("Edit", msg::TAKE_SNAPSHOT, per("ctrl+cmd+4", "ctrl+shift+a", "ctrl+shift+a"), |s, _| crate::snapshot::open(s)).after_("copy:").id_("take-snapshot").tool("snapshot", &crate::tools::SNAPSHOT).when(has_document).doc(),
         item("Edit", msg::SELECT_ALL, same("mod+a"), select_all).popup_only_().when(has_document),
@@ -729,6 +791,10 @@ fn table() -> Vec<Command> {
         item("Edit", msg::MARKUP_REDACT, per("shift+cmd+r", "ctrl+shift+r", "ctrl+shift+r"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::Redact)).after_standard().tool("redact", &crate::edit::markup::REDACT).sub_(msg::MARK_UP, msg::MARKUP_REDACT),
         item("Edit", msg::MARKUP_EDIT_TEXT, per("ctrl+cmd+e", "ctrl+shift+e", "ctrl+shift+e"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::Text)).after_standard().tool("edit-text", &crate::edit::text_edit::ICON).sub_(msg::MARK_UP, msg::MARKUP_EDIT_TEXT),
         item("Edit", msg::SIGN, per("ctrl+cmd+k", "ctrl+shift+k", "ctrl+shift+k"), |s, _| crate::edit::sign::start(s)).after_standard().tool("sign", &crate::edit::sign::SIGN),
+        #[cfg(feature = "fs")]
+        plain("Edit", msg::CERT_COMMAND, |s, _| crate::edit::sign::certificate::open(s)).after_standard().doc(),
+        #[cfg(not(feature = "fs"))]
+        plain("Edit", msg::CERT_COMMAND, |s, _| crate::signatures::sign(s)).after_standard().doc(),
         item("Edit", msg::STAMPS, per("ctrl+cmd+j", "ctrl+shift+j", "ctrl+shift+j"), |s, _| crate::edit::stamping::start(s)).after_standard().tool("stamps", &crate::edit::stamping::ICON),
         plain("Edit", msg::STAMP, |s, tx| crate::edit::document::pick(s, "stamp", tx)).after_standard().tool("stamp", &crate::tools::STAMP),
         plain("Edit", msg::REMOVE_WATERMARKS, crate::edit::watermarks::open).after_standard().id_("remove-watermarks").keywords_(msg::KW_WATERMARKS).when(has_document).doc(),
@@ -801,6 +867,10 @@ fn table() -> Vec<Command> {
         item("View", msg::OUTLINE, per("mod+alt+3", "f12", "ctrl+alt+3"), |s, _| crate::edit::show_panel(s, crate::edit::Panel::Outline)).doc(),
         // Only for a document with layers, as Next change only while comparing.
         item("View", msg::LAYERS, per("mod+alt+5", "ctrl+shift+6", "ctrl+alt+5"), |s, _| crate::layers::show(s)).when(crate::layers::available).doc(),
+        #[cfg(feature = "fs")]
+        plain("View", msg::SIGNATURES_TITLE, |s, _| crate::signatures::open(s)).doc().id_("signatures"),
+        #[cfg(not(feature = "fs"))]
+        plain("View", msg::WEB_SIGN_VERIFY, |s, _| crate::signatures::open(s)).doc().id_("signatures"),
         // Preview's key for its notes; the list is on the right (edit::notes). Ctrl+Alt types
         // characters on Windows (AltGr), so Ctrl+Shift there.
         item("View", msg::NOTES, per("mod+alt+4", "ctrl+shift+4", "ctrl+alt+4"), |s, _| crate::edit::notes::toggle(s)).doc().id_("notes"),
@@ -811,6 +881,35 @@ fn table() -> Vec<Command> {
         plain("View", msg::CUSTOMIZE_TOOLBAR, |s, _| crate::tools::customize(s)).when(has_document),
         // VS Code's chord first (the one shown), then ⌘K (Ctrl+K), as web apps and SumatraPDF.
         item("View", msg::ALL_COMMANDS, same("mod+shift+p, mod+k"), crate::palette::open).always_(),
+        separator("View"),
+        // Tab strip position and tab groups. The titles of the toggles follow the window's state
+        // (`title_for`), so the menu and the palette always say what picking one does now.
+        dynamic_item("View", Title::Vertical, same("mod+shift+v"), crate::groups::toggle_vertical).id_("toggle-vertical-tabs").sub_only(msg::TABS),
+        dynamic("View", Title::TabRail, |s, _| crate::groups::toggle_pin(s)).id_("toggle-tab-rail").sub_only(msg::TABS).when(|s| s.tab_layout.vertical),
+        plain("View", msg::NEW_TAB_GROUP, |s, _| {
+            if let Some(id) = s.tab().map(|t| t.id) {
+                crate::groups::new_group(s, id);
+            }
+        })
+        .id_("new-tab-group")
+        .sub_only(msg::TABS)
+        .when(|s| s.tab().is_some()),
+        dynamic("View", Title::TabGroup, |s, _| {
+            if let Some(group) = current_group(s) {
+                crate::groups::toggle_group(s, group);
+            }
+        })
+        .id_("toggle-tab-group")
+        .sub_only(msg::TABS)
+        .when(|s| current_group(s).is_some()),
+        plain("View", msg::REMOVE_FROM_GROUP, |s, _| {
+            if let Some(id) = s.tab().map(|t| t.id) {
+                crate::groups::set_group(s, id, None);
+            }
+        })
+        .id_("remove-from-group")
+        .sub_only(msg::TABS)
+        .when(|s| s.tab().is_some_and(|t| t.group.is_some())),
         separator("View"),
         item("View", msg::TOGGLE_SPLIT_VIEW, per("mod+alt+n", "shift+alt+n", "shift+alt+n"), |s, _| crate::split::toggle(s)).tool("split-view", &ic::SPLIT).sub_(msg::SPLIT_VIEW, msg::SPLIT_VIEW),
         plain("View", msg::SYNC_SCROLLING, |s, _| crate::split::toggle_sync(s)).sub_(msg::SPLIT_VIEW, msg::SYNC_SCROLLING).when(crate::split::two),
@@ -965,6 +1064,7 @@ fn table() -> Vec<Command> {
         // What's picked on the page, and the tools.
         key(TextEdit, msg::SELECTION_MENU, per("", "shift+f10, contextmenu", "shift+f10, contextmenu"), |s, _| crate::edit::markup::typing_menu_from_keys(s)).when(crate::edit::text_box::typing).listed().menu_key().instead(&["selection-menu", "picked-menu"]).id_("text-box-menu"),
         key(Picked, msg::SELECTION_MENU, per("", "shift+f10, contextmenu", "shift+f10, contextmenu"), |s, _| crate::edit::markup::menu_from_keys(s)).listed().menu_key().instead(&["selection-menu"]).id_("picked-menu"),
+        key(Picked, msg::IMAGE_COPY, same("mod+c"), crate::edit::picture::copy).when(crate::edit::picture::picked_image).instead(&["copy"]).id_("copy-picked-image"),
         key(Picked, msg::DELETE_SELECTED, same("backspace, delete"), |s, _| crate::edit::markup::delete_selected(s)).instead(&["delete-pages", "remove-last-mark"]).id_("delete-selected"),
         key(Picked, msg::MARKUP_EDIT_TEXT, same("enter"), |s, _| crate::edit::markup::edit_picked(s)).when(crate::edit::markup::picked_text_box).instead(&["grid-open", "apply-crop", "place-text-box", "choose", "scan-next-page", "stamp-place-middle"]).id_("edit-text-box"),
         // A point at a time, ten with Shift.
@@ -983,7 +1083,7 @@ fn table() -> Vec<Command> {
         key(Picked, msg::PICKED_SHRINK, same("alt+left, alt+down"), |s, _| crate::edit::stamping::grow(s, 1.0 / 1.05)).when(crate::edit::stamping::picked_movable).instead(&["back", "next-page", "outline-fold-all"]).id_("picked-shrink"),
         key(Picked, msg::STAMPS_TURN_RIGHT, same("r"), |s, _| crate::edit::stamping::turn_by(s, 15.0)).when(crate::edit::stamping::picked_stamp).id_("stamp-turn"),
         key(Picked, msg::STAMPS_TURN_LEFT, same("shift+r"), |s, _| crate::edit::stamping::turn_by(s, -15.0)).when(crate::edit::stamping::picked_stamp).id_("stamp-turn-back"),
-        key(Sign, msg::STAMPS_PLACE_MIDDLE, same("enter"), |s, _| crate::edit::stamping::place_middle(s)).when(crate::edit::stamping::placing).instead(&["grid-open"]).id_("stamp-place-middle"),
+        key(Sign, msg::STAMPS_PLACE_MIDDLE, same("enter"), |s, _| crate::edit::sign::place_middle(s)).instead(&["grid-open"]).id_("stamp-place-middle"),
         key(Markup, msg::REMOVE_LAST_MARK, same("backspace, delete"), |s, _| {
             crate::edit::redact::remove_last(s);
         })
@@ -1032,6 +1132,7 @@ fn table() -> Vec<Command> {
         key(Customize, msg::MOVE_TOOL_RIGHT, same("alt+right"), |s, tx| crate::tools::move_focused(s, tx, true)).instead(&["forward", "picked-grow"]),
         key(Dialog, msg::CLOSE_ABOUT, same("mod+w"), |s, _| crate::about::close(s)).when(|s| s.about.open).id_("close-about"),
         key(Dialog, msg::CLOSE, same("mod+w"), |s, _| crate::whats_new::close(s)).when(|s| s.whats_new.open).id_("close-whats-new"),
+        key(Dialog, msg::CLOSE, same("mod+w"), |s, _| crate::signatures::close(s)).when(crate::signatures::active).id_("close-signatures"),
     ];
     // Tabs 1–8 by place, after the last (Show last tab is ⌘9).
     for n in 1..=8u8 {

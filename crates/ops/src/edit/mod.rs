@@ -23,6 +23,8 @@ pub mod assemble;
 pub mod attachments;
 pub mod blank;
 pub mod catalog;
+#[cfg(feature = "signing")]
+pub mod certificate;
 pub mod compress;
 pub mod content;
 pub mod crop;
@@ -49,6 +51,8 @@ pub mod script_author;
 pub mod page_images;
 pub mod pdfa;
 pub mod picture;
+pub mod plugin;
+pub mod recipe;
 pub(crate) mod scripts;
 pub mod sign;
 pub mod split_merge;

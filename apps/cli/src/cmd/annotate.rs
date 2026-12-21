@@ -19,7 +19,7 @@ fn nums(s: &str, what: &str) -> Result<Vec<f64>, Fail> {
 }
 
 /// `x,y,w,h` as a page-space rectangle.
-fn box_of(s: &str, what: &str) -> Result<[f64; 4], Fail> {
+pub(super) fn box_of(s: &str, what: &str) -> Result<[f64; 4], Fail> {
     match nums(s, what)?[..] {
         [x, y, w, h] if w > 0.0 && h > 0.0 => Ok([x, y, x + w, y + h]),
         _ => Err(Fail::usage(format!("{what} `{s}` needs x,y,w,h with a positive size"))),
@@ -710,6 +710,16 @@ pub struct AnnotateMoveArgs {
     /// Its new area, page points from the displayed top-left: x,y,w,h.
     #[arg(long = "to", value_name = "X,Y,W,H", allow_hyphen_values = true)]
     pub to: Option<String>,
+    /// Turn a drawing this many degrees clockwise about its middle (negative: anticlockwise); a
+    /// rectangle or an ellipse becomes a polygon.
+    #[arg(long, value_name = "DEG", allow_hyphen_values = true)]
+    pub rotate: Option<f64>,
+    /// A line's or an arrow's start (an arrow's tail), page points: x,y.
+    #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+    pub start: Option<String>,
+    /// A line's or an arrow's end (an arrow's head), page points: x,y.
+    #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+    pub end: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -731,6 +741,12 @@ pub struct AnnotateSignArgs {
     /// A signature image (PNG or JPEG), its paper taken out.
     #[arg(long, value_name = "FILE")]
     pub image: Option<String>,
+    /// Render material ink instead of plain vectors. Strokes use the 448 by 160 point pad.
+    #[arg(long, value_parser = ["blood", "watercolor", "fountain", "ballpoint"], conflicts_with_all = ["image", "font_file"])]
+    pub material: Option<String>,
+    /// The hand to write a typed material signature with.
+    #[arg(long, value_parser = ["slash", "cursive", "print", "loose", "vintage"], requires_all = ["typed", "material"])]
+    pub style: Option<String>,
     /// The font a typed signature is set in.
     #[arg(long, value_name = "PATH")]
     pub font_file: Option<String>,
@@ -765,12 +781,32 @@ fn annotate_move(a: &AnnotateMoveArgs, g: &Global) -> Result<(), Fail> {
     let annot = obj_id(&a.id)?;
     let by = a.by.as_deref().map(|s| parse_xy(s, "--by")).transpose()?;
     let to = a.to.as_deref().map(|s| box_of(s, "--to")).transpose()?;
-    if by.is_none() == to.is_none() {
-        return Err(Fail::usage("annotate move takes --by dx,dy or --to x,y,w,h"));
+    if a.rotate.is_some_and(|deg| !deg.is_finite()) {
+        return Err(Fail::usage("--rotate must be a finite number of degrees"));
+    }
+    let start = a.start.as_deref().map(|s| parse_xy(s, "--start")).transpose()?;
+    let end = a.end.as_deref().map(|s| parse_xy(s, "--end")).transpose()?;
+    let ends = start.is_some() || end.is_some();
+    if [by.is_some(), to.is_some(), a.rotate.is_some(), ends].iter().filter(|x| **x).count() != 1 {
+        return Err(Fail::usage("annotate move takes one of --by dx,dy, --to x,y,w,h, --rotate deg, or --start x,y and --end x,y"));
     }
     edit_each("annotate move", &a.files, g, |_, doc| {
         let page = page_of(doc.page_count(), a.page)?;
         let found = find_annot(doc, page, annot)?;
+        // Turned, or a line's ends moved: the shape changes, not only its rectangle.
+        if a.rotate.is_some() || ends {
+            let mut m = found.markup.ok_or_else(|| Fail::usage("only a drawing turns or has ends to move"))?;
+            m.shape = match a.rotate {
+                Some(deg) => m.shape.rotated(deg).ok_or_else(|| Fail::usage("only ink, rectangles, ellipses, polygons, lines and arrows turn"))?,
+                None => {
+                    let [s0, e0] = m.shape.ends().ok_or_else(|| Fail::usage("--start and --end move a line's or an arrow's ends"))?;
+                    m.shape.with_ends(start.unwrap_or(s0), end.unwrap_or(e0)).ok_or_else(|| Fail::usage("--start and --end move a line's or an arrow's ends"))?
+                }
+            };
+            doc.apply(Op::EditMarkup { page, annot, markup: m, date: annots::stamp().1 }).map_err(Fail::from)?;
+            let rect = find_annot(doc, page, annot)?.rect;
+            return Ok((SaveOptions::default(), serde_json::json!({"page": a.page, "id": a.id, "rect": rect.map(|v| (v * 100.0).round() / 100.0)}), vec![]));
+        }
         let target = match (to, by) {
             (Some(t), _) => t,
             (None, Some([dx, dy])) => [found.rect[0] + dx, found.rect[1] + dy, found.rect[2] + dx, found.rect[3] + dy],
@@ -793,7 +829,7 @@ fn annotate_move(a: &AnnotateMoveArgs, g: &Global) -> Result<(), Fail> {
 }
 
 /// A drawn signature's strokes: one per `|`, its points `x,y` separated by `;`.
-fn strokes_of(s: &str) -> Result<Vec<Vec<[f32; 2]>>, Fail> {
+pub(super) fn strokes_of(s: &str) -> Result<Vec<Vec<[f32; 2]>>, Fail> {
     let mut out = Vec::new();
     for piece in s.split('|').map(str::trim).filter(|p| !p.is_empty()) {
         let mut stroke = Vec::new();
@@ -812,7 +848,7 @@ fn strokes_of(s: &str) -> Result<Vec<Vec<[f32; 2]>>, Fail> {
 }
 
 /// The handwriting font a typed signature is set in when none is given (SIL OFL).
-static SIGNATURE_FONT: &[u8] = include_bytes!("../../../desktop/assets/DancingScript.ttf");
+pub(super) static SIGNATURE_FONT: &[u8] = include_bytes!("../../../desktop/assets/DancingScript.ttf");
 
 fn annotate_sign(a: &AnnotateSignArgs, g: &Global) -> Result<(), Fail> {
     let rect = box_of(&a.rect, "--box")?;
@@ -821,7 +857,37 @@ fn annotate_sign(a: &AnnotateSignArgs, g: &Global) -> Result<(), Fail> {
         return Err(Fail::usage("say what the signature is: --typed NAME, --strokes X,Y;X,Y or --image FILE"));
     }
     let color = a.color.as_deref().map(rgb).transpose()?.flatten().unwrap_or([0.05, 0.1, 0.35]).map(|c| c as f32);
-    let sig = if let Some(name) = &a.typed {
+    let sig = if let Some(material) = a.material.as_deref() {
+        use reader_ink::{Material, Style};
+        let material = match material {
+            "blood" => Material::Blood,
+            "watercolor" => Material::Watercolor,
+            "fountain" => Material::Fountain,
+            _ => Material::Ballpoint,
+        };
+        let drawing = if let Some(name) = &a.typed {
+            let style = match a.style.as_deref() {
+                Some("cursive") => Style::Cursive,
+                Some("print") => Style::Print,
+                Some("loose") => Style::Loose,
+                Some("vintage") => Style::Vintage,
+                _ => Style::Slash,
+            };
+            if !reader_ink::supported(name) {
+                return Err(Fail::usage("the handwriting cannot represent this name; omit --material to use the signature font"));
+            }
+            reader_ink::typed(name, style)
+        } else {
+            let strokes = strokes_of(a.strokes.as_deref().unwrap_or_default())?;
+            if strokes.iter().flatten().any(|p| !(0.0..=448.0).contains(&p[0]) || !(0.0..=160.0).contains(&p[1])) {
+                return Err(Fail::usage("material strokes must be inside the 448 by 160 point pad"));
+            }
+            reader_ink::drawn(&strokes)
+        };
+        let ink = if material == Material::Blood && a.color.is_none() { [0.78, 0.008, 0.093] } else { color };
+        let frame = drawing.frame(material, ink, drawing.duration + reader_ink::SETTLE);
+        sign::texture(1792, 640, &reader_ink::raster(&frame, 1792, 640)).map_err(Fail::from)?
+    } else if let Some(name) = &a.typed {
         let font: std::borrow::Cow<'_, [u8]> = match &a.font_file {
             Some(path) => {
                 crate::confine::read(path)?;

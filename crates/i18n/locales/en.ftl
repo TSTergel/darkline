@@ -55,6 +55,8 @@ main-menu = Main menu
 close-other-tabs = Close other tabs
 # Tab context menu: closes the tabs after this one (to its right in left-to-right languages).
 close-tabs-right = Close tabs to the right
+# Tab context menu: opens the tab's file again in a new tab, read and edited apart from the first.
+duplicate-tab = Duplicate tab
 mute-tab = Mute tab
 unmute-tab = Unmute tab
 # Tooltip of the toolbar button that shows or hides the sidebar.
@@ -588,12 +590,18 @@ markup-strike-through = Strike-through
 markup-note = Note
 # Markup tool: draws a rectangle.
 markup-rectangle = Rectangle
+# Markup tool: draws an ellipse (a circle with Shift).
+markup-ellipse = Ellipse
 # Draw's pill with Rectangle, and a picked rectangle's menu: the colour inside it (a noun).
 markup-fill = Fill
 # The first fill choice: no fill, the rectangle is its outline alone.
 markup-fill-none = None
 # Markup tool: draws an arrow.
 markup-arrow = Arrow
+# Markup tool: draws a straight line.
+markup-line = Line
+# The toolbar while drawing, and a picked drawing's menu: how thick its lines are (pick 1 to 8 pt).
+markup-line-width = Line width
 # Markup tool: marks areas whose content is permanently removed (redaction).
 markup-redact = Redact
 # Markup tool: changes the words of a line of the page's text.
@@ -1130,7 +1138,7 @@ stamps-turn-left = Turn the stamp 15° anticlockwise
 stamps-place-middle = Put the stamp in the middle of the page
 
 # Edit Text: the hint (a paragraph or a line), the bar under a paragraph (splitting and joining blocks,
-# when it doesn't fit below, closing up), and the notice after saving a signed file. $why is the
+# when it doesn't fit below, closing up), and the signed document notice. $why is the
 # editor's reason (in English), $alt a key's name, $size a type size.
 text-click-block-mac = Click a paragraph or line to change its text, ⌥-click for one line
 text-click-block = Click a paragraph or line to change its text, { $alt }-click for one line
@@ -1142,8 +1150,9 @@ text-fit = Fit ({ $size } pt)
 text-fit-none = A tenth smaller, it still doesn’t fit
 text-overlap = Let it overlap
 text-close-up = Close up the space
-text-saved-signed = Saved as an update
-text-saved-signed-about = The file is signed, so the text you replaced is still in its history.
+signed-notice = Digital signatures detected, not verified. Editing page content invalidates them.
+signed-save-about = Saving these changes will invalidate the digital signatures. Save a copy to keep the signed original.
+signed-copy-name = { $name } (copy).pdf
 ## Recovery of unsaved changes, the window, status pills, keys.
 
 # Button that closes a message.
@@ -1223,6 +1232,9 @@ key-ctrl = Ctrl
 key-alt = Alt
 ## Printing. Errors show in a pill as "message: technical reason".
 
+print-orientation = Choose print orientation
+print-orientation-about = Auto turns each page to fit the paper. Changing orientation in the print dialog turns Auto off for this job.
+print-auto-orientation = Choose print orientation automatically
 # A pill while the print job is prepared.
 print-preparing = Preparing to print…
 print-refused = This document doesn’t allow printing
@@ -3382,6 +3394,14 @@ scene3d-zoom-out = Move away from model
 settings-3d-open = Open 3D models automatically
 # Under that switch.
 settings-3d-open-about = Models a document marks to open with their page open by themselves, a moment after it’s opened. Off, they wait for a click.
+# Settings ▸ General, a switch (desktop): whether a launch brings back the documents left open last time.
+settings-reopen = Reopen documents on launch
+# Under that switch. Unsaved changes are offered back after a crash whatever it says.
+settings-reopen-about = Bring back the documents left open last time. Off, only the files you open appear; unsaved changes are still offered back.
+# Settings ▸ General, a switch: whether the files closed last are kept and listed.
+settings-recent-files = Keep recent files
+# Under that switch; turning it off clears the list.
+settings-recent-files-about = Show the files you closed last when no document is open, and under Open recent. Off, none are kept and the list is cleared.
 # Settings ▸ Keyboard shortcuts: between a command's two shortcuts (Ctrl+Shift+P or Ctrl+K).
 shortcuts-or = or
 # Windows: a shortcut refused because Ctrl+Alt is AltGr there.
@@ -4735,3 +4755,295 @@ props-standards-tagged = tagged
 props-standards-not-tagged = not tagged
 # Repair pane: placeholder hint inside the Document title input.
 a11y-title-placeholder = Add a document title
+
+# All apps, tab layout and groups.
+switch-vertical-tabs = Switch to vertical tabs
+# All apps, tab layout and groups.
+switch-horizontal-tabs = Switch to horizontal tabs
+# All apps, tab layout and groups.
+collapse-tab-rail = Collapse vertical tab bar
+# All apps, tab layout and groups.
+expand-tab-rail = Expand vertical tab bar
+# All apps, tab layout and groups.
+tabs-on-top = Tabs on top
+# All apps, tab layout and groups.
+tabs-on-side = Tabs on the side
+# All apps, tab layout and groups.
+tab-position = Tab position
+# All apps, tab layout and groups.
+new-tab-group = New tab group
+# All apps, tab layout and groups.
+add-new-tab-group = Add to new tab group
+# All apps, tab layout and groups.
+add-to-group = Add to group
+# All apps, tab layout and groups.
+remove-from-group = Remove from group
+# All apps, tab layout and groups.
+collapse-tab-group = Collapse group
+# All apps, tab layout and groups.
+expand-tab-group = Expand group
+# All apps, tab layout and groups.
+rename-tab-group = Rename group…
+# All apps, tab layout and groups.
+change-group-color = Change color
+# All apps, tab layout and groups.
+ungroup-tabs = Ungroup
+# All apps, tab layout and groups.
+close-tab-group = Close group
+# All apps, tab layout and groups.
+open-in-group = Open in group
+# All apps, tab layout and groups.
+tab-group-name = Group name
+# All apps, tab layout and groups.
+resize-tab-rail = Resize vertical tab bar
+# All apps, tab group colour.
+group-teal = Teal
+# All apps, tab group colour.
+group-blue = Blue
+# All apps, tab group colour.
+group-purple = Purple
+# All apps, tab group colour.
+group-pink = Pink
+# All apps, tab group colour.
+group-red = Red
+# All apps, tab group colour.
+group-orange = Orange
+# All apps, tab group colour.
+group-yellow = Yellow
+# All apps, tab group colour.
+group-green = Green
+plugins-title = Plugins
+plugins-about = Plugins run locally. Enabling a plugin grants the permissions listed below.
+plugins-import = Import plugin…
+plugins-invalid = Couldn’t import this plugin. Check its format, size and identifier.
+plugins-fault = This plugin stopped. Review its permissions before trying again.
+plugins-disabled = Off
+plugins-enabled = On
+plugins-running = Running
+plugins-reload = Reload plugin
+plugins-remove = Remove plugin
+plugins-run = Run command
+plugins-read = Read document details and selection
+plugins-edit = Propose edits for you to confirm
+plugins-ui = Show controls
+plugins-shader = Render an ink surface
+plugins-gpu = Use offscreen graphics
+plugins-storage = Keep local settings
+plugins-preview = Draw a preview
+plugins-busy = The preview is still rendering. Try again in a moment.
+plugins-style = Signature style
+plugins-standard = Standard
+plugins-output = Generate text for you to copy or save
+plugins-save-text = Save text…
+plugins-save-failed = Couldn’t save this text. Choose a different file and try again.
+plugins-import-hint = Choose a single TOML package, or select plugin.toml, main.js and an optional shade.wgsl together.
+plugins-result = Plugin result
+plugins-truncated = Only the first part of the selection is included.
+plugins-apply = Apply changes
+plugins-ocr = Recognize text
+plugins-image = Save image…
+plugins-go = Go to page
+plugins-cancel = Cancel
+plugins-stale = The page changed. Run the plugin again.
+plugins-failed = Couldn’t apply the changes. Check the page and try again.
+plugins-replay = Replay
+plugins-hand = Handwriting
+plugins-material = Ink
+plugins-color = Color
+plugins-annotations-read = Read annotations
+plugins-outline-read = Read the outline
+plugins-page-text = Read page text
+plugins-links-resolve = Resolve links
+plugins-page-preview = Read a page preview
+plugins-export-text = Generate text for you to copy or save
+plugins-export-image = Export an image
+plugins-metadata-propose = Propose metadata changes for you to confirm
+plugins-ocr-request = Request text recognition
+plugins-page-shader = Shade a page
+plugins-pdf-query = Query PDF page details
+plugins-page-overlay = Draw overlays on the page
+plugins-vector-recipe = Propose vector graphics for you to confirm
+plugins-table-compute = Compute tables from page content
+plugins-image-failed = Couldn’t save the image. Choose another file and try again.
+plugins-ocr-failed = Couldn’t recognize text on this page. Try again.
+# Type's ink material (a row of choices): ordinary vector ink, or a live effect painted as fountain pen, ballpoint, watercolour or liquid blood.
+sign-material = Material
+sign-plain = Plain
+sign-blood = Liquid blood
+sign-watercolor = Watercolor
+sign-fountain = Fountain pen
+sign-ballpoint = Ballpoint
+# Type's handwriting style (a row of choices): slashing calligraphy, connected cursive, drafting print, relaxed, or vintage script.
+sign-handwriting = Handwriting
+sign-slash = Slash
+sign-cursive = Executive
+sign-print = Italic
+sign-loose = Loose
+sign-vintage = Vintage
+# Button beside the pad: plays the typed signature's ink animation again.
+sign-replay = Replay
+# Under the pad when the live ink effect couldn't be made; Standard is the built-in signature style.
+sign-ink-error = Couldn’t create the ink effect. Choose Standard instead.
+
+## Sign a separate copy with a certificate.
+cert-command = Sign with a certificate…
+cert-title = Sign with a certificate
+cert-about = Sign a copy of “{ $name }”. The original stays unchanged.
+cert-source = Certificate source
+cert-file = PKCS#12 file
+cert-card = Card or token
+cert-private = Unlock private certificates
+cert-token-hint = Choose a token to unlock its certificates. You may need to enter your PIN again when you sign.
+cert-pin-needed = Enter the token PIN.
+cert-bad-url = Enter an HTTP or HTTPS URL without a username or password.
+cert-open-failed = Couldn’t open a signing certificate. Check the file and password.
+cert-module = Choose a trusted PKCS#11 library from your card or token provider. It will run on this computer.
+cert-pick = Certificate
+cert-issuer = Issued by { $issuer } · Expires { $date }
+cert-pin = Token PIN
+cert-field = Signature field
+cert-new = Create a new field
+cert-root = Choose a trusted timestamp root…
+cert-save = Sign and save…
+cert-filename = { $name } signed.pdf
+cert-failure = Couldn’t sign the copy. { $error }
+cert-reason = Reason (optional)
+cert-location = Location (optional)
+cert-details = Show signer details on the page
+cert-artwork = Signature artwork
+cert-no-art = None
+cert-add-time = Add trusted timestamp
+cert-server = Timestamp server
+cert-custom = Custom server…
+cert-url = Timestamp server URL
+cert-no-eligible = No eligible signing certificates found. Choose a valid certificate that allows document signing.
+cert-store-empty = No signing certificates found
+cert-keychain-hint = Create or import a signing certificate in Keychain Access, then check again.
+cert-windows-hint = Import a signing certificate with its private key into your Personal store, then check again.
+cert-open-keychain = Open Keychain Access
+cert-open-windows = Open Certificate Manager
+cert-check-again = Check again
+cert-store-failed = Couldn’t open the certificate manager. Try opening it manually.
+cert-changed = The document changed. Reopen the signing dialog to review it.
+# A refusal: signing appends to the file, and an encrypted one would be written decrypted.
+cert-encrypted = A password-protected PDF can’t be signed. Remove its password, then sign a copy.
+cert-about-field = Sign “{ $field }” in a copy of “{ $name }”.
+cert-time-privacy = The server receives a hash of the signature and, for an archive timestamp, a hash of the document. The PDF stays on this device.
+
+## Inspect existing digital signatures.
+signatures-title = Signatures
+signature-details = Signature details
+signature-view-cert = View certificate
+signature-view-version = View signed version
+signature-version = Signed version
+signature-checking = Checking signatures…
+signature-empty = This document has no signatures.
+signature-read-failed = Couldn’t check the signatures. Reopen the saved PDF and try again.
+signature-changed = The document has unsaved changes. Reopen a saved copy to check its signatures.
+signature-preview-failed = Couldn’t display the signed version.
+signature-intact = Signed content is intact
+signature-tampered = Signed content has changed
+signature-invalid = Signature verification failed
+signature-unsupported = Unsupported signature
+signature-later = Later revisions exist
+signature-latest = No later revisions
+signature-coverage-unknown = Revision coverage unknown
+signature-signer = Signer
+signature-pdf-time = Time claimed in PDF
+signature-cms-time = Time claimed by signer
+signature-time = Signing time
+signature-timestamp = Timestamp
+signature-provider = Timestamp provider
+signature-verified-time = Verified time
+signature-absent = No timestamp
+signature-verified = Verified
+signature-failed = Failed
+signature-unknown = Unknown
+signature-unchecked = Not checked
+signature-not-supported = Unsupported
+signature-valid-at-timestamp = Valid at timestamp
+signature-valid-at-signing = Valid at claimed time
+signature-valid-now = Valid now
+signature-permitted = Can sign documents
+signature-trust = Signer trust
+signature-trusted = Trusted
+signature-untrusted = Untrusted
+signature-root = Choose trusted root…
+signature-root-hint = Choose a PEM root you trust for this check only. System trust settings won’t change.
+signature-root-failed = Couldn’t read the root certificate. Choose a PEM certificate.
+signature-revocation = Revocation
+signature-issuer = Issuer
+signature-serial = Serial number
+signature-start = Valid from
+signature-end = Expires
+signature-fingerprint = SHA-256 fingerprint
+signature-embedded = Embedded certificates
+signature-yes = Yes
+signature-no = No
+signature-reason = Reason
+signature-location = Location
+signature-contact = Contact
+
+sig-panel-view = View signatures
+sig-panel-compare = Compare versions
+sig-panel-current = Current version
+sig-panel-missing = No page in this version
+sig-panel-bytes = Byte ranges
+sig-panel-changes = Allowed changes
+sig-panel-none = None
+sig-panel-forms = Fill forms and sign
+sig-panel-notes = Fill forms, sign and annotate
+sig-panel-system = Verified with a system root.
+sig-panel-explicit = Verified with the selected root.
+sig-panel-usage = The certificate does not allow document signing.
+sig-panel-expired = A certificate in the chain has expired.
+sig-panel-future = A certificate in the chain is not yet valid.
+sig-panel-self = The certificate is self-signed.
+sig-panel-roots = No system roots are available.
+sig-panel-invalid = The certificate chain could not be verified.
+sig-panel-root = The root certificate is not trusted.
+sig-panel-intermediate = An intermediate certificate is missing.
+sig-panel-issuer = The issuer is unknown.
+
+web-sign-verify = Verify signatures
+web-sign-save = Sign and download…
+web-sign-key = Choose private key…
+web-sign-pem = If the PEM file has no private key, choose a separate key file.
+web-sign-invisible = Sign without a visible mark
+web-sign-local = Signing happens in this browser. Your PDF and private key stay on this device.
+
+cert-sign-new-local = Local
+cert-sign-new-signer = Local signer
+cert-sign-new-local-hint = Create a self-signed test certificate for this copy only. Other people won’t automatically trust it.
+cert-sign-new-local-cert = Local self-signed certificate
+cert-sign-new-generate = Create certificate
+cert-sign-new-formats = Choose a PKCS#12, PEM or DER file. You can select a separate private key for PEM or DER.
+cert-sign-new-key = Choose a separate private key…
+cert-sign-new-kind = Signature type
+cert-sign-new-approve = Approve the document
+cert-sign-new-lock = Certify: no changes (P1)
+cert-sign-new-forms = Certify: allow forms and signatures (P2)
+cert-sign-new-notes = Certify: allow forms, signatures and comments (P3)
+cert-sign-new-crls = Add revocation lists…
+cert-sign-new-lt = For long-term validation, add current DER lists for the signer and timestamp authority chains.
+cert-sign-new-archive = Add an archive timestamp
+cert-sign-new-name-limit = Enter a name of up to 45 characters.
+cert-sign-new-crl-limit = Choose up to 64 revocation lists totaling at most 32 MiB.
+
+sig-panel-trailing = Unverified data follows the signed version
+sig-panel-forbidden = Later changes are not allowed
+sig-panel-permitted = Later changes are allowed
+sig-panel-unclear = Couldn’t confirm whether later changes are allowed
+sig-panel-good = Not revoked
+sig-panel-revoked = Revoked
+sig-panel-ltv = Long-term validation
+sig-panel-root-hint = Choose a trusted PEM or DER root for this check only. System settings won’t change.
+
+web-sign-format = PEM or DER file
+
+sig-diff-revisions = Later revisions
+sig-diff-fields = Changed fields
+sig-diff-locked = Locked fields changed
+sig-diff-content = Page content
+sig-diff-evidence = Validation evidence
+sig-diff-other = Other changes

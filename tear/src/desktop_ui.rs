@@ -46,6 +46,14 @@ const PAGES: [usize; 4] = [5, 2, 1, 3];
 /// The shortest page of each fixture, in points: page moves can only bring a page to the top
 /// when every page is taller than the view.
 const SHORTEST: [f32; 4] = [300.0, 700.0, 500.0, 800.0];
+/// The page each of multi.pdf's outline entries goes to (Intro, Middle, Aside, End); the other
+/// fixtures have no outline.
+const OUTLINE_PAGES: [usize; 4] = [0, 2, 2, 4];
+
+/// The outline entry the sidebar highlights for `page`: the latest one at or before it.
+fn section(page: usize) -> Option<usize> {
+    OUTLINE_PAGES.iter().rposition(|p| *p <= page)
+}
 
 fn name(f: u8) -> &'static str { NAMES[f as usize] }
 fn pages(f: u8) -> usize { PAGES[f as usize] }
@@ -135,10 +143,13 @@ fn multi_pdf() -> Vec<u8> {
         p.str(8 + i, stream(&page_text(&format!("Cover page {}", i + 1)), ""));
     }
     p.str(13, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
-    p.str(14, "<< /Type /Outlines /First 15 0 R /Last 17 0 R /Count 3 >>");
+    // Middle and Aside share page 3: a click on Middle must stay picked while the view is on
+    // that page, though Aside is the later entry there (OUTLINE_PAGES).
+    p.str(14, "<< /Type /Outlines /First 15 0 R /Last 17 0 R /Count 4 >>");
     p.str(15, "<< /Title (Intro) /Parent 14 0 R /Dest [3 0 R /Fit] /Next 16 0 R >>");
-    p.str(16, "<< /Title (Middle) /Parent 14 0 R /Dest [5 0 R /Fit] /Prev 15 0 R /Next 17 0 R >>");
-    p.str(17, "<< /Title (End) /Parent 14 0 R /Dest [7 0 R /Fit] /Prev 16 0 R >>");
+    p.str(16, "<< /Title (Middle) /Parent 14 0 R /Dest [5 0 R /Fit] /Prev 15 0 R /Next 22 0 R >>");
+    p.str(22, "<< /Title (Aside) /Parent 14 0 R /Dest [5 0 R /Fit] /Prev 16 0 R /Next 17 0 R >>");
+    p.str(17, "<< /Title (End) /Parent 14 0 R /Dest [7 0 R /Fit] /Prev 22 0 R >>");
     p.str(18, "<< /Names [(intro) [3 0 R /Fit] (mid) [5 0 R /XYZ 0 400 0]] >>");
     // The first page's links: another page in this file, a named action, and the same file by
     // name (a GoToR: the app opens or goes to it, never silently).
@@ -238,6 +249,8 @@ pub struct Snap {
     pub active: usize,
     pub sidebar: bool,
     pub panel: String,
+    /// The outline entry the sidebar highlights for the tab in view.
+    pub outline_target: Option<usize>,
     pub notes: bool,
     pub closing: Option<String>,
     pub script: Option<String>,
@@ -249,6 +262,9 @@ pub struct Snap {
     pub popup: bool,
     pub ui: Option<Ui>,
     pub burger_menu: Option<BurgerMenuSnap>,
+    /// Alt+Tab and a tap of Alt (`Action::AltTab`): a menu was open before it, the ≡ menu after
+    /// Alt+Tab away, after coming back with Alt down, and after a tap of Alt alone.
+    pub alt_tab: Option<[bool; 4]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -318,6 +334,7 @@ fn panel_name(p: Panel) -> String {
         Panel::Outline => "outline",
         Panel::Changes => "changes",
         Panel::Layers => "layers",
+        Panel::Plugins => "plugins",
     }
     .to_string()
 }
@@ -405,6 +422,7 @@ fn snap(rt: &Runtime<App>) -> Snap {
         active: s.active,
         sidebar: s.sidebar,
         panel: panel_name(s.edit.panel),
+        outline_target: edit::bookmarks::target(s),
         notes: s.edit.nt.open,
         closing: s.edit.closing.map(closing_name),
         script: js::waiting(s).map(str::to_string),
@@ -414,6 +432,7 @@ fn snap(rt: &Runtime<App>) -> Snap {
         popup: s.popup.is_some() || s.own_menu.is_some() || s.custom.menu.is_some() || s.layout_open,
         ui: None,
         burger_menu: None,
+        alt_tab: None,
     }
 }
 
@@ -580,6 +599,8 @@ pub enum Action {
     Forward,
     Sidebar,
     Panel { panel: u8 },
+    /// A click on multi.pdf's outline entry `row` in the sidebar.
+    Outline { row: u8 },
     Notes,
     Layer { row: u8 },
     LayersReset,
@@ -595,6 +616,8 @@ pub enum Action {
     ScriptCancel,
     Ui,
     BurgerMenu,
+    /// Alt+Tab away and back the way Windows reports it, then a tap of Alt alone (#561).
+    AltTab,
     Escape,
 }
 
@@ -669,6 +692,14 @@ fn prime_links(rt: &mut Rt) -> Result<usize, String> {
 fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<Snap, String> {
     match action {
         Action::Open { fixture } => {
+            // A second launch sends its caller's directory and file, including for a tab
+            // that's already open. The same model checks both opening and reactivation.
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let launch = reader_desktop::rune::LaunchArgs::new(vec!["--".into(), name(*fixture).into()], Some(dir.to_owned()));
+                reader_desktop::boot::open_args(&mut rt.state, launch);
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             rt.state.open_path(dir.join(name(*fixture)));
             settle(rt);
         }
@@ -779,6 +810,10 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
                 _ => Panel::Layers,
             };
             edit::show_panel(&mut rt.state, p);
+            settle(rt);
+        }
+        Action::Outline { row } => {
+            reader_desktop::outline::activate(&mut rt.state, *row as usize);
             settle(rt);
         }
         Action::Notes => {
@@ -932,6 +967,67 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
             });
             return Ok(out);
         }
+        Action::AltTab => {
+            use reader_desktop::rune::{PhysicalInput, PhysicalKeyCode};
+            let (alt, none) = (Mods { alt: true, ..Mods::default() }, Mods::default());
+            let alt_key = |pressed: bool| PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, mods: if pressed { alt } else { none }, pressed, repeat: false, text: None, consumed_mods: Default::default() };
+            let before = snap(rt).popup;
+            let focus = rt.core().focused_key().map(|k| k.to_string());
+            rt.window_focus(true);
+            rt.frame(FRAME);
+            // Away: Alt down, the switcher takes the Tab, Windows clears the modifiers, then the
+            // window hears it lost focus.
+            rt.physical_with_fallback(PhysicalInput::Modifiers(alt), None);
+            rt.physical_with_fallback(alt_key(true), None);
+            rt.frame(FRAME);
+            rt.physical_with_fallback(PhysicalInput::Modifiers(none), None);
+            rt.window_focus(false);
+            settle(rt);
+            let mut away = rt.state.own_menu.is_some();
+            // The same within one frame, the view waiting to be built: Rune queues the modifiers
+            // for the frame, after the window heard it lost focus.
+            rt.window_focus(true);
+            settle(rt);
+            rt.invalidate();
+            rt.physical_with_fallback(PhysicalInput::Modifiers(alt), None);
+            rt.physical_with_fallback(alt_key(true), None);
+            rt.physical_with_fallback(PhysicalInput::Modifiers(none), None);
+            rt.window_focus(false);
+            settle(rt);
+            away |= rt.state.own_menu.is_some();
+            // Back with Alt still down from the switcher, then its release.
+            rt.physical_with_fallback(PhysicalInput::Modifiers(alt), None);
+            rt.window_focus(true);
+            rt.frame(FRAME);
+            rt.physical_with_fallback(PhysicalInput::Modifiers(none), None);
+            rt.physical_with_fallback(alt_key(false), None);
+            settle(rt);
+            let back = rt.state.own_menu.is_some();
+            // A tap of Alt alone, in Windows' order: the ≡ menu, which Escape closes.
+            let mut tap = false;
+            if !before && !away && !back {
+                for pressed in [true, false] {
+                    rt.physical_with_fallback(PhysicalInput::Modifiers(if pressed { alt } else { none }), None);
+                    rt.physical_with_fallback(alt_key(pressed), None);
+                    rt.frame(FRAME);
+                }
+                settle(rt);
+                tap = rt.state.own_menu.is_some();
+                if tap {
+                    rt.key(KeyEvent { key: Key::Escape, mods: none });
+                    settle(rt);
+                }
+            }
+            // The keys back where they were, as the menu's button took them.
+            rt.update(|_, tx| match focus {
+                Some(k) => tx.focus(k, false),
+                None => tx.blur(),
+            });
+            settle(rt);
+            let mut out = snap(rt);
+            out.alt_tab = Some([before, away, back, tap]);
+            return Ok(out);
+        }
         Action::Escape => {
             rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
             settle(rt);
@@ -954,6 +1050,13 @@ pub struct Model {
     pub active: usize,
     pub sidebar: bool,
     pub panel: String,
+    /// The panel the reader last picked: kept across tabs, shown wherever the document has it.
+    pub preferred: String,
+    /// The tab the reader picked Outline on: it stays there, outline or not, until another tab
+    /// is in view.
+    pub override_tab: Option<u64>,
+    /// The outline entry clicked: its tab, its row, and the page the click landed on.
+    pub pin: Option<(u64, usize, Option<usize>)>,
     pub notes: bool,
     pub closing: Option<String>,
     pub script: Option<String>,
@@ -1163,6 +1266,24 @@ fn predict(m: &mut Model, a: &Action) -> Result<(), Failure> {
                 _ => "layers",
             }
             .into();
+            m.preferred = m.panel.clone();
+            m.override_tab = if *panel == 1 { m.active_tab().map(|t| t.id) } else { None };
+        }
+        Action::Outline { row } => {
+            let r = *row as usize;
+            let p = *OUTLINE_PAGES.get(r).ok_or_else(|| Failure::assert("outline", "no such entry"))?;
+            if m.active_fixture() != Some(MULTI) {
+                return Err(Failure::assert("outline", "only multi.pdf has an outline"));
+            }
+            let now = m.current_page();
+            let t = m.tabs.get_mut(m.active).ok_or_else(|| Failure::assert("outline", "no tab"))?;
+            // Through nav::jump, as Jump.
+            if p != now {
+                t.back.push(now);
+                t.forward.clear();
+            }
+            m.pin = Some((t.id, r, None));
+            m.page_expect = Some(p);
         }
         Action::Notes => m.notes = !m.notes,
         Action::Layer { row } => {
@@ -1360,14 +1481,37 @@ fn predict(m: &mut Model, a: &Action) -> Result<(), Failure> {
             None => m.lock_expect = Some(false),
         },
         Action::Fit { page } => m.fit_expect = Some(if *page { "page" } else { "width" }.into()),
-        Action::Wheel { .. } | Action::Scroll { .. } | Action::Ui | Action::BurgerMenu => {}
+        Action::Wheel { .. } | Action::Scroll { .. } | Action::Ui | Action::BurgerMenu | Action::AltTab => {}
     }
-    // The Layers panel is only for a document with layers: the app gives it up for Pages when
-    // another tab is in view (layers::poll).
-    if m.panel == "layers" && m.active_fixture() != Some(LAYERS) {
-        m.panel = "pages".into();
-    }
+    resolve_panel(m);
     Ok(())
+}
+
+/// The sidebar panel for the tab in view (edit::sync_panel): the reader's preferred one where the
+/// document has it, Pages where it doesn't, the preference kept for the next document that does.
+/// Layers is only for a document with layers; Outline picked on a tab stays there.
+fn resolve_panel(m: &mut Model) {
+    let Some(id) = m.active_tab().map(|t| t.id) else { return };
+    if m.override_tab.is_some_and(|t| t != id) {
+        m.override_tab = None;
+    }
+    let f = m.active_fixture();
+    if m.panel == "layers" && f != Some(LAYERS) {
+        m.panel = "pages".into();
+        if m.override_tab == Some(id) {
+            m.override_tab = None;
+        }
+        return;
+    }
+    if m.override_tab == Some(id) {
+        return;
+    }
+    m.panel = match m.preferred.as_str() {
+        "layers" if f == Some(LAYERS) => "layers",
+        "outline" if f == Some(MULTI) => "outline",
+        _ => "pages",
+    }
+    .into();
 }
 
 fn remove_tab(m: &mut Model, i: usize) {
@@ -1441,6 +1585,23 @@ fn verify_state(m: &Model, s: &Snap) -> Result<(), Failure> {
     if s.sidebar != m.sidebar || s.panel != m.panel || s.notes != m.notes {
         return Err(fail("state/panels", format!("sidebar {} {} notes {}, the model {} {} {}", s.sidebar, s.panel, s.notes, m.sidebar, m.panel, m.notes)));
     }
+    // The outline's highlight follows the page in view: the latest entry at or before it, or the
+    // entry clicked while the view is still on the page the click landed on.
+    let multi = s.tabs.get(s.active).filter(|t| t.path.ends_with(name(MULTI)));
+    match multi {
+        Some(t) if t.outline == OUTLINE_PAGES.len() => {
+            let tracked = section(t.current);
+            let pinned = m.pin.filter(|(id, _, at)| *id == t.id && at.is_none_or(|p| p == t.current)).map(|(_, r, _)| r);
+            if s.outline_target != tracked && (pinned.is_none() || s.outline_target != pinned) {
+                return Err(fail("state/outline", format!("entry {:?} highlighted on page {}, the model expected {tracked:?} (or the click {pinned:?})", s.outline_target, t.current)));
+            }
+        }
+        Some(_) => {}
+        None if !s.tabs.is_empty() && s.outline_target.is_some() => {
+            return Err(fail("state/outline", format!("entry {:?} highlighted in a document without an outline", s.outline_target)));
+        }
+        None => {}
+    }
     if s.closing != m.closing {
         return Err(fail("state/closing", format!("{:?}, the model {:?}", s.closing, m.closing)));
     }
@@ -1479,6 +1640,12 @@ fn verify_state(m: &Model, s: &Snap) -> Result<(), Failure> {
 
 fn verify(m: &mut Model, a: &Action, s: &Snap) -> Result<(), Failure> {
     verify_state(m, s)?;
+    // A click picks its own entry, even where another shares its page.
+    if let Action::Outline { row } = a
+        && s.outline_target != Some(*row as usize)
+    {
+        return Err(fail("outline/click", format!("entry {:?} highlighted after a click on {row}", s.outline_target)));
+    }
     if let Some(p) = m.page_expect
         && s.tabs.get(s.active).map(|t| t.current) != Some(p)
     {
@@ -1532,6 +1699,18 @@ fn verify(m: &mut Model, a: &Action, s: &Snap) -> Result<(), Failure> {
         }
         if m.sidebar && m.panel == "layers" && !has("l0") {
             return Err(fail("ui/layers", format!("the first layer row is missing: find [{}]", unfold(&ui.find))));
+        }
+    }
+    // Alt+Tab away or back never opens the ≡ menu; a tap of Alt alone does, off macOS (#561).
+    if let (Action::AltTab, Some([false, away, back, tap])) = (a, s.alt_tab) {
+        if away || back {
+            return Err(fail("alt-tab/menu", format!("the ≡ menu opened on Alt+Tab (away {away}, back {back})")));
+        }
+        if tap == cfg!(target_os = "macos") {
+            return Err(fail("alt-tap/menu", format!("a tap of Alt alone: menu {tap}")));
+        }
+        if s.popup {
+            return Err(fail("alt-tap/close", "Escape left the ≡ menu open"));
         }
     }
     if let (Action::BurgerMenu, Some(bm)) = (a, &s.burger_menu) {
@@ -1616,7 +1795,7 @@ impl Test for DesktopUi {
 
     fn state(&self) -> Model {
         // The app opens on the Pages panel, sidebar closed, its first tab numbered 1.
-        Model { panel: "pages".into(), next_id: 1, ..Model::default() }
+        Model { panel: "pages".into(), preferred: "pages".into(), next_id: 1, ..Model::default() }
     }
 
     fn choices(&self, w: &World<'_, Model>) -> Vec<Choice<Action>> {
@@ -1695,6 +1874,7 @@ impl Test for DesktopUi {
         c.push(Choice::exact(Notes).weight(3));
         c.push(Choice::exact(Ui).weight(5));
         c.push(Choice::exact(BurgerMenu).weight(4));
+        c.push(Choice::exact(AltTab).weight(3));
         if active == Some(LAYERS) {
             c.push(Choice::exact(Panel { panel: 2 }).weight(5));
             if m.last.tabs.get(m.active).is_some_and(|t| t.per_row == 1) {
@@ -1744,6 +1924,9 @@ impl Test for DesktopUi {
                     for kind in 0..3u8 {
                         c.push(Choice::exact(ClickLink { kind }).weight(3));
                     }
+                    for row in 0..OUTLINE_PAGES.len() as u8 {
+                        c.push(Choice::exact(Outline { row }).weight(3));
+                    }
                 }
             }
             if m.tabs.get(m.active).is_some_and(|t| !t.back.is_empty()) {
@@ -1783,6 +1966,10 @@ impl Test for DesktopUi {
     fn reply(&self, w: &mut World<'_, Model>, sent: &Sent, reply: Value) -> Result<(), Failure> {
         let a: Action = sent.decode()?;
         let s: Snap = serde_json::from_value(reply).map_err(|e| fail("reply", e))?;
+        // A click's pin holds on the page it landed on.
+        if let (Action::Outline { .. }, Some((_, _, at))) = (&a, w.state.pin.as_mut()) {
+            *at = s.tabs.get(s.active).map(|t| t.current);
+        }
         // The first sight of a document's own data seeds the model.
         if let Some(l) = tab_of(w.state, &s, LAYERS).and_then(|t| t.layers.as_ref())
             && w.state.layers.is_none()
@@ -1790,6 +1977,12 @@ impl Test for DesktopUi {
             w.state.layers = Some(LayerM::from(l));
         }
         verify(w.state, &a, &s)?;
+        // Another tab or another page lets the pin go: the highlight follows the page again.
+        if let Some((id, _, at)) = w.state.pin
+            && s.tabs.get(s.active).is_none_or(|t| t.id != id || at != Some(t.current))
+        {
+            w.state.pin = None;
+        }
         w.state.booted = true;
         w.state.last = s;
         Ok(())
@@ -2550,6 +2743,13 @@ impl Test for SplitClip {
     }
 }
 
+mod image_paste;
+mod launch_prefs;
+mod page_frames;
+mod print_orientation;
+mod present_frame;
+mod signatures;
+
 pub fn tests() -> Vec<Box<dyn ErasedTest>> {
-    vec![Box::new(DesktopUi), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip)]
+    vec![Box::new(DesktopUi), Box::new(print_orientation::Printing), Box::new(page_frames::PageFrames), Box::new(present_frame::PresentFrame), Box::new(signatures::Signatures), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip), Box::new(image_paste::ImagePaste), Box::new(launch_prefs::LaunchPrefs)]
 }
