@@ -20,6 +20,7 @@ pub mod pages;
 pub mod pdfa;
 pub mod picture;
 pub mod redact;
+pub(crate) mod reload;
 pub mod replace;
 pub mod sign;
 pub mod split_merge;
@@ -59,6 +60,10 @@ pub struct Editor {
     /// The file as the last save left it (its length and modified time): an update may be
     /// appended over that save's own update, never over another program's write.
     saved_file: Option<(u64, i128)>,
+    /// The exact revision for certificate operations at the clean point. Keep the preview and
+    /// undo history on their original object numbers: a rewrite can renumber even form widgets.
+    #[cfg(feature = "fs")]
+    saved_pdf: Option<reader_core::Result<Document>>,
     /// `EditDoc::page_keys` of what the tab shows: pages whose key an edit keeps keep their
     /// rendered pixels.
     keys: Vec<u64>,
@@ -72,6 +77,12 @@ pub struct Editor {
 #[derive(Default)]
 pub struct TabEdit {
     pub editor: Option<Editor>,
+    /// A failed signing dialog waiting for its tab to return to the foreground.
+    #[cfg(feature = "fs")]
+    signing_retry: Option<Box<sign::certificate::State>>,
+    /// Signature presence, not validation. Set by the form worker or the first edit.
+    pub(crate) signed: bool,
+    signed_dismissed: bool,
     /// Pages selected in the sidebar (indices into the shown document).
     pub selected: BTreeSet<usize>,
     pub anchor: Option<usize>,
@@ -88,6 +99,12 @@ pub struct TabEdit {
 }
 
 impl TabEdit {
+    /// Whether a failed certificate-signing dialog is waiting for this tab to return.
+    #[cfg(feature = "fs")]
+    pub(crate) fn has_signing_retry(&self) -> bool {
+        self.signing_retry.is_some()
+    }
+
     /// The document's revision, as agents read it: every change, undo and save moves it on.
     pub fn rev(&self) -> u64 {
         self.revs + self.editor.as_ref().map_or(0, |e| e.doc.revision())
@@ -107,6 +124,27 @@ pub enum Panel {
     Changes,
     /// The document's layers (layers.rs), listed only when it has some.
     Layers,
+    /// A plugin's panel (plugins), listed only when an enabled plugin contributes one.
+    Plugins,
+}
+
+impl Panel {
+    /// Serialised preference for `session.json` (`""` for the default `Pages`).
+    pub fn as_pref_str(self) -> &'static str {
+        match self {
+            Panel::Outline => "outline",
+            Panel::Layers => "layers",
+            Panel::Pages | Panel::Changes | Panel::Plugins => "",
+        }
+    }
+
+    pub fn parse_pref(s: &str) -> Panel {
+        match s {
+            "outline" => Panel::Outline,
+            "layers" => Panel::Layers,
+            _ => Panel::Pages,
+        }
+    }
 }
 
 /// What to do once unsaved changes are settled.
@@ -122,6 +160,14 @@ pub enum Closing {
 #[derive(Default)]
 pub struct Edit {
     pub panel: Panel,
+    /// The reader's preferred sidebar panel (`Pages`, `Outline` or `Layers`), kept across tabs
+    /// and restarts. When a document lacks this panel, `panel` falls back to `Pages` without
+    /// overwriting `preferred_panel`.
+    pub preferred_panel: Panel,
+    /// Tab where the reader (or a transient command) explicitly chose a panel for that tab alone
+    /// (for example opening `Outline` on a document with no outline to add or generate bookmarks),
+    /// cleared as soon as another tab becomes active.
+    pub(crate) panel_override_tab: Option<u64>,
     /// The thumbnails' right-click menu or the strip's ⋯, while one is open (`pages::layers`).
     pub page_menu: Option<pages::PageMenu>,
     /// The gap between two thumbnails under the pointer (an insertion index), and the row whose
@@ -145,6 +191,10 @@ pub struct Edit {
     pub drop_row: Option<usize>,
     /// The unsaved-changes question is open.
     pub closing: Option<Closing>,
+    /// Saving this tab would invalidate signatures on the original.
+    signed_save: Option<u64>,
+    /// The deferred close and any remaining tabs in the group being closed.
+    after_signing: Option<(Closing, Vec<u64>)>,
     /// Tabs the user chose "Don't Save" on during the current multi-tab window close or quit;
     /// cleared if a later tab cancels the close so those tabs stay dirty with their journals intact.
     pub(crate) discarding: Vec<u64>,
@@ -194,16 +244,47 @@ pub struct Edit {
 
 /// Work finished off the main thread (a compressed copy, a stamp's preview, the fonts a text edit
 /// can use). True when the view changed.
-pub fn poll(s: &mut App) -> bool {
-    document::poll(s) | stamps::poll(s) | bookmarks::poll(s) | text_edit::poll(s) | replace::poll(s) | crop::poll(s) | flatten::poll(s) | split_merge::poll(s) | impose::poll(s) | watermarks::poll(s) | pdfa::poll(s) | greyscale::poll(s) | accessibility::poll(s)
+pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    let signing = sign::poll(s);
+    let sign_changed = signing != sign::Poll::Idle;
+    if sign_changed && !sign::saving(s) && let Some((closing, queue)) = s.edit.after_signing.take() {
+        // Keep the document and the error on screen after a failed save.
+        if signing == sign::Poll::SaveFailed {
+            s.edit.discarding.clear();
+            if closing == Closing::Quit {
+                crate::updater::view::quit_cancelled(s);
+                tx.cancel_quit();
+            }
+        } else {
+            if matches!(closing, Closing::Tab(_)) {
+                s.rail.closing = queue;
+            }
+            go_on(s, closing, tx);
+        }
+    }
+    sign_changed
+        | document::poll(s)
+        | stamps::poll(s)
+        | bookmarks::poll(s)
+        | text_edit::poll(s)
+        | replace::poll(s)
+        | crop::poll(s)
+        | flatten::poll(s)
+        | split_merge::poll(s)
+        | impose::poll(s)
+        | watermarks::poll(s)
+        | pdfa::poll(s)
+        | greyscale::poll(s)
+        | accessibility::poll(s)
 }
 
-/// The document dialogs, over everything else.
-/// One of the editing dialogs is open: stamps, a document operation, the redaction question, a
-/// new signature or stamp, the page size.
+/// A document dialog owns the keyboard.
 pub fn dialog_open(s: &App) -> bool {
+    if crate::signatures::active(s) {
+        return true;
+    }
     let e = &s.edit;
-    e.st.open.is_some() || e.dc.open.is_some() || e.rd.confirm || e.sg.create.is_some() || stamping::dialog_open(s) || e.cr.size_open || e.fl.open || e.sm.split.open || e.sm.merge.open || impose::is_open() || e.wm.open || e.pa.open || greyscale::is_open() || e.a11y.open
+    e.signed_save.is_some() || e.st.open.is_some() || e.dc.open.is_some() || e.rd.confirm || sign::dialog_open(s) || stamping::dialog_open(s) || e.cr.size_open || e.fl.open || e.sm.split.open || e.sm.merge.open || impose::is_open() || e.wm.open || e.pa.open || greyscale::is_open() || e.a11y.open
 }
 
 pub fn dialogs(s: &App, k: &Kit, layer: &mut Vec<El>) {
@@ -236,7 +317,32 @@ pub fn toggle_sidebar(s: &mut App) {
     crate::tiles::sync(s);
 }
 
+/// Restore the preferred sidebar panel from a saved session.
+pub fn restore_panel(s: &mut App, saved: &str) {
+    let pref = Panel::parse_pref(saved);
+    s.edit.preferred_panel = pref;
+    s.edit.panel = pref;
+    s.edit.panel_override_tab = None;
+}
+
+/// Show `panel` in the sidebar and remember it as the reader's preferred panel (except transient
+/// `Changes`).
 pub fn show_panel(s: &mut App, panel: Panel) {
+    if panel != Panel::Changes {
+        s.edit.preferred_panel = panel;
+    }
+    s.edit.panel_override_tab = if panel == Panel::Outline { s.tab().map(|t| t.id) } else { None };
+    show_panel_only(s, panel);
+}
+
+/// Show `panel` in the sidebar without changing the reader's saved preference (used for
+/// document-dictated modes such as `/NonFullScreenPageMode` or `Select Odd/Even Pages`).
+pub fn show_panel_transient(s: &mut App, panel: Panel) {
+    s.edit.panel_override_tab = s.tab().map(|t| t.id);
+    show_panel_only(s, panel);
+}
+
+fn show_panel_only(s: &mut App, panel: Panel) {
     s.edit.panel = panel;
     if !s.sidebar && notes::cramped(s) {
         s.edit.nt.open = false;
@@ -246,16 +352,66 @@ pub fn show_panel(s: &mut App, panel: Panel) {
     crate::tiles::sync(s);
 }
 
+/// Resolve the active sidebar panel for the active tab from `preferred_panel`, temporarily
+/// falling back to `Pages` when the preferred panel is unavailable for this document without
+/// overwriting `preferred_panel`.
+pub fn sync_panel(s: &mut App) -> bool {
+    let Some(tab) = s.tab() else { return false };
+    let id = tab.id;
+    if s.edit.panel_override_tab.is_some_and(|t| t != id) {
+        s.edit.panel_override_tab = None;
+    }
+    let Some(tab) = s.tab() else { return false };
+    let Some(layered) = tab.doc.as_ref().map(|d| d.has_layers()) else { return false };
+    // While `outline_loaded` is still false on an async open, keep Outline until
+    // `Opened::Outline` arrives so an outlined document never flashes to Pages.
+    let outlined = !tab.outline.is_empty() || !tab.outline_loaded;
+    // Comparing, or a comparison waiting for its documents (compare::begin, Swap Sides).
+    if s.edit.panel == Panel::Changes && (crate::compare::active(s) || s.split.as_ref().is_some_and(|sp| sp.compare)) {
+        return false;
+    }
+    // Layers is never available on a document without layers, even if overridden.
+    if s.edit.panel == Panel::Layers && !layered {
+        s.edit.panel = Panel::Pages;
+        if s.edit.panel_override_tab == Some(id) {
+            s.edit.panel_override_tab = None;
+        }
+        return true;
+    }
+    // Respect an explicit override on this tab (such as opening Outline on an outline-less PDF
+    // to add or generate bookmarks, or a transient presentation exit) until switching away.
+    if s.edit.panel_override_tab == Some(id) {
+        return false;
+    }
+    if s.edit.panel == Panel::Outline && (bookmarks::preview(s).is_some() || bookmarks::generating(s) || crate::outline::filtering(s)) {
+        return false;
+    }
+    let desired = match s.edit.preferred_panel {
+        Panel::Layers if layered => Panel::Layers,
+        Panel::Plugins if crate::plugins::has_panels(s) => Panel::Plugins,
+        Panel::Outline if outlined => Panel::Outline,
+        _ => Panel::Pages,
+    };
+    if s.edit.panel != desired {
+        s.edit.panel = desired;
+        true
+    } else {
+        false
+    }
+}
+
 /// The sidebar's column: the switch between its panels (in a row level with the frame's
 /// toolbar) over the pages, or over `outline` (the outline, the layers or the changes).
 pub fn sidebar(s: &App, k: &Kit, dark: bool, outline: Option<El>) -> El {
     // F6's region for the pages and the outline.
     let mut side = col().key("sidebar").role("navigation").label(t::sidebar()).w(crate::chrome::SIDEBAR_W).h_full().min_h(0.0);
     {
-        // Pages and Outline; Layers for a document that has some; comparing, the changes. Each
-        // with its icon for where the words don't fit, and its command's shortcut.
+        // Pages and Outline; Layers for a document that has some; comparing, the changes;
+        // Plugins while one is enabled with a panel. Each with its icon for where the words
+        // don't fit, and its command's shortcut.
         let comparing = crate::compare::active(s);
         let layered = crate::layers::available(s);
+        let plugin_panels = crate::plugins::has_panels(s);
         let mut panels: Vec<(Panel, &str, &'static rune::Icon, &str)> = vec![(Panel::Pages, t::pages(), &ic::FILE_DOCUMENT, "pages"), (Panel::Outline, t::outline(), &ic::BULLET_LIST, "outline")];
         if layered {
             panels.push((Panel::Layers, t::layers(), &crate::layers::ICON, "layers"));
@@ -263,32 +419,40 @@ pub fn sidebar(s: &App, k: &Kit, dark: bool, outline: Option<El>) -> El {
         if comparing {
             panels.push((Panel::Changes, t::changes(), &ic::REVIEW, ""));
         }
+        if plugin_panels {
+            panels.push((Panel::Plugins, t::plugins_title(), &ic::EXTENSIONS, ""));
+        }
         let shown = match s.edit.panel {
             _ if outline.is_none() => Panel::Pages,
             Panel::Changes if comparing => Panel::Changes,
             Panel::Layers if layered => Panel::Layers,
+            Panel::Plugins if plugin_panels => Panel::Plugins,
             _ => Panel::Outline,
         };
         let picked = panels.iter().position(|p| p.0 == shown).unwrap_or(0);
-        let mut order = [Panel::Pages; 4];
-        for (o, p) in order.iter_mut().zip(&panels) {
-            *o = p.0;
-        }
-        let last = panels.len() - 1;
         let labels: Vec<&str> = panels.iter().map(|p| p.1).collect();
         let tabs = |labels: &[&str]| {
             let mut pick = SegmentedControl::new(labels, Some(picked)).width(Some(crate::chrome::SIDEBAR_W - 16.0)).label(t::sidebar());
             for (i, p) in panels.iter().enumerate().filter(|(_, p)| !p.3.is_empty()) {
                 pick = pick.shortcut(i, crate::keymap::label(p.3));
             }
-            pick.on_pick(move |s: &mut App, i, _tx: &mut Tx| show_panel(s, order[i.min(last)]))
+            let order: Vec<Panel> = panels.iter().map(|p| p.0).collect();
+            pick.on_pick(move |s: &mut App, i, tx: &mut Tx| {
+                let Some(&panel) = order.get(i.min(order.len().saturating_sub(1))) else { return };
+                if panel == Panel::Plugins {
+                    crate::plugins::open_panel(s, tx);
+                } else {
+                    show_panel(s, panel);
+                }
+            })
         };
         // Words, each tab as wide as its own needs, where they all read whole; where they
         // wouldn't (three tabs in German), icons for all, each named in its tooltip and to
         // assistive technology.
         let mut pick = tabs(&labels);
         if !pick.labels_fit(k) {
-            pick = tabs(&["", "", "", ""][..labels.len()]);
+            let blank = vec![""; labels.len()];
+            pick = tabs(&blank);
             for (i, p) in panels.iter().enumerate() {
                 pick = pick.icon(i, p.2).help(i, p.1);
             }
@@ -331,6 +495,16 @@ fn open_bytes(path: &Path) -> reader_core::Result<Arc<Bytes>> {
     crate::files::bytes(path).map(Arc::new)
 }
 
+/// Keep the fields, including signature targets, on the same snapshot as the
+/// editor and the displayed pages even if another app replaces the file.
+fn open_edit(doc: &Document, path: &Path) -> reader_core::Result<EditDoc> {
+    let password = document::password(path);
+    match doc.engine_file() {
+        Some(pdf) => edit::open_engine(pdf, password.as_deref(), Some(path)),
+        None => open_bytes(path).and_then(|b| edit::open(b, password.as_deref(), Some(path))),
+    }
+}
+
 /// The active tab's editor, opened on its first edit.
 pub(crate) fn editor(s: &mut App) -> Option<&mut Editor> {
     editor_at(s, s.active)
@@ -342,13 +516,7 @@ pub(crate) fn editor_at(s: &mut App, i: usize) -> Option<&mut Editor> {
     if tab.edit.editor.is_none() {
         let base = tab.doc.clone()?;
         let t0 = rune::time::now();
-        // The file the tab shows, as read for it: not read again.
-        let password = document::password(&tab.path);
-        let doc = match base.engine_file() {
-            Some(pdf) => edit::open_engine(pdf, password.as_deref(), Some(&tab.path)),
-            None => open_bytes(&tab.path).and_then(|b| edit::open(b, password.as_deref(), Some(&tab.path))),
-        };
-        let doc = match doc {
+        let doc = match open_edit(&base, &tab.path) {
             Ok(d) => d,
             Err(e) => {
                 s.edit.error = Some(t::cant_edit(&tab.title, e));
@@ -360,7 +528,8 @@ pub(crate) fn editor_at(s: &mut App, i: usize) -> Option<&mut Editor> {
         if s.trace {
             eprintln!("trace: editor opened for {} in {:.1} ms", tab.title, t0.elapsed().as_secs_f32() * 1000.0);
         }
-        tab.edit.editor = Some(Editor { doc, base, saved: 0, rebased: false, saved_file: None, keys, ckeys, groups: Vec::new() });
+        tab.edit.signed = doc.is_signed();
+        tab.edit.editor = Some(Editor::new(doc, base, keys, ckeys));
     }
     tab.edit.editor.as_mut()
 }
@@ -378,12 +547,35 @@ pub(crate) fn restore_with_saved(s: &mut App, i: usize, doc: EditDoc, saved: u64
     // edits were made, renumbering its objects.
     let Ok(base) = doc.engine_document(0) else { return false };
     let Some(tab) = s.tabs.get_mut(i) else { return false };
-    tab.edit.editor = Some(Editor { doc, base, saved, rebased, saved_file, keys, ckeys, groups: Vec::new() });
+    tab.edit.signed = doc.is_signed();
+    tab.edit.editor = Some(Editor { saved, rebased, saved_file, ..Editor::new(doc, base, keys, ckeys) });
     show(s, i);
     true
 }
 
 impl Editor {
+    fn new(doc: EditDoc, base: Document, keys: Vec<u64>, ckeys: Vec<u64>) -> Self {
+        Self {
+            doc, base, keys, ckeys, saved: 0, rebased: false, saved_file: None, groups: Vec::new(),
+            #[cfg(feature = "fs")]
+            saved_pdf: None,
+        }
+    }
+
+    #[cfg(feature = "fs")]
+    pub(crate) fn saved_pdf(&self) -> Option<&reader_core::Result<Document>> {
+        self.saved_pdf.as_ref().filter(|_| self.doc.state_mark() == self.saved)
+    }
+
+    #[cfg(feature = "fs")]
+    pub(crate) fn signature_edit(&self, path: &Path) -> reader_core::Result<(EditDoc, Document)> {
+        match self.saved_pdf() {
+            Some(Ok(doc)) => Ok((open_edit(doc, path)?, doc.clone())),
+            Some(Err(e)) => Err(e.clone()),
+            None => Ok((self.doc.clone(), self.base.clone())),
+        }
+    }
+
     /// The file now holds this state (a save wrote it, `rewritten` when it wrote every object
     /// rather than appending; `file` is the file as it was left, for a later append): it's the
     /// clean point from here, and undo back to it makes the tab clean again.
@@ -604,7 +796,9 @@ pub(crate) fn show(s: &mut App, i: usize) {
     let ocr_pairs: Vec<(usize, usize)> = ckeys.iter().enumerate().filter_map(|(j, k)| cfirst.get(k).map(|&p| (p, j))).collect();
     ed.ckeys = ckeys;
     ed.keys = keys;
-    tab.edit.fields = edit::forms::fields(&ed.doc);
+    tab.edit.fields = forms::fields(&ed.doc);
+    #[cfg(feature = "fs")]
+    forms::refresh_targets(ed, &tab.path, &mut tab.edit.fields);
     let old = tab.doc.replace(doc.clone());
     // Another document: its annotations may have moved, so the 3D viewport and the page's model
     // cache are for a file that is no longer on screen.
@@ -614,6 +808,9 @@ pub(crate) fn show(s: &mut App, i: usize) {
     // Pages the edit changed in place (an annotation added): their old pixels stay up, marked
     // provisional, until the new ones land, so the page doesn't flash white.
     let kept: std::collections::HashSet<usize> = pairs.iter().map(|&(_, j)| j).collect();
+    let rotated = i == s.active && old_sizes.len() == sizes.len() && old_sizes.iter().zip(sizes.iter()).enumerate().any(|(p, (old, new))| {
+        !kept.contains(&p) && old != new && old.w == new.h && old.h == new.w
+    });
     let redrawn: std::collections::HashSet<usize> = (0..sizes.len()).filter(|j| !kept.contains(j) && old_sizes.get(*j) == sizes.get(*j)).collect();
     relay(&mut tab.view, sizes.clone(), &pairs, viewport, scale);
     // A document split against itself: its other view too, in its own pane.
@@ -628,10 +825,15 @@ pub(crate) fn show(s: &mut App, i: usize) {
     // A page edit leaves the entries as they were, and the reader's folding with them.
     let keep = crate::outline::same(&tab.outline, &rows);
     tab.outline = rows;
+    tab.outline_loaded = true;
     tab.ov.rebuild(&tab.outline, keep);
     let rows = tab.outline.len();
-    s.edit.ol.selected = s.edit.ol.selected.filter(|i| *i < rows);
-    s.edit.ol.renaming = s.edit.ol.renaming.filter(|i| *i < rows);
+    // The pick and the rename are the tab in view's; an edit to a tab behind leaves them.
+    if i == s.active {
+        let keep_selected = s.edit.ol.selected.filter(|i| *i < rows);
+        bookmarks::select(s, keep_selected);
+        s.edit.ol.renaming = s.edit.ol.renaming.filter(|i| *i < rows);
+    }
     // The edit shows a new document: the old one's clips stop (their keys name it).
     crate::media::replaced(&mut s.media, old.as_ref(), &doc);
     if let Some(old) = old {
@@ -674,7 +876,11 @@ pub(crate) fn show(s: &mut App, i: usize) {
     if !query.trim().is_empty() {
         s.start_search_in(i, query);
     }
-    crate::tiles::sync(s);
+    if rotated {
+        crate::tiles::handoff(s);
+    } else {
+        crate::tiles::sync(s);
+    }
 }
 
 // ---- Page operations on the active tab's selection ----
@@ -869,6 +1075,23 @@ pub fn download_copy(s: &mut App, tx: &mut Tx) {
 
 // ---- Saving ----
 
+pub fn signed_notice(s: &App, k: &Kit) -> Option<El> {
+    use rune_kit::{IconButton, IconButtonVariant};
+    s.tab().filter(|t| t.edit.signed && !t.edit.signed_dismissed)?;
+    let words = t::signed_notice();
+    let pill = row().key("signed-notice").min_h(28.0).py(2.0).pl(12.0).pr(4.0).gap(6.0)
+        .radius(14.0).center().shrink().min_w(0.0).fill(k.c.bg_base)
+        .child(rune::text(words).font(k.ty.small_medium).color(k.c.text_muted).wrap().shrink().min_w(0.0))
+        .child(IconButton::new(&ic::XMARK_SMALL).variant(IconButtonVariant::GhostMuted).help(t::close())
+            .on_press(|s: &mut App| {
+                if let Some(tab) = s.tab_mut() {
+                    tab.edit.signed_dismissed = true;
+                }
+            }).build(k).key("signed-close"));
+    Some(crate::chrome::top_notice(s, pill, k))
+}
+
+
 /// Areas the document's redactions removed, where they still are: those not followed by an edit
 /// that moves pages or changes their geometry (those were checked when applied).
 fn redactions(doc: &EditDoc) -> Vec<(usize, Vec<[f64; 4]>)> {
@@ -946,11 +1169,19 @@ enum Unsaved {
     Failed(String),
 }
 
-/// Whether any active inline editor (form field, text edit, text box, or note) holds typed text
-/// that has not been committed to the document yet.
+/// Whether an inline edit or a signature in progress must hold off an automatic restart.
 #[cfg(any(test, feature = "updates"))]
 pub(crate) fn has_uncommitted(s: &App) -> bool {
-    forms::has_uncommitted(s) || text_edit::has_uncommitted(s) || text_box::has_uncommitted(s) || markup::has_uncommitted(s)
+    sign::dialog_open(s) || forms::has_uncommitted(s) || text_edit::has_uncommitted(s) || text_box::has_uncommitted(s) || markup::has_uncommitted(s)
+}
+
+/// Whether tab `tab_id` holds uncommitted inline typing (form field, text edit, text box, or note).
+#[cfg(any(test, feature = "fs"))]
+pub(crate) fn has_uncommitted_in(s: &App, tab_id: u64) -> bool {
+    forms::has_uncommitted_in(s, tab_id)
+        || text_edit::has_uncommitted_in(s, tab_id)
+        || text_box::has_uncommitted_in(s, tab_id)
+        || markup::has_uncommitted_in(s, tab_id)
 }
 
 /// What's being typed into a form field, a text edit, a text box or a note, taken into the
@@ -990,11 +1221,14 @@ fn save_to(s: &mut App, i: usize, to: Option<PathBuf>, over: bool) -> bool {
     // One file, one tab: Save As over a file another tab shows closes that tab once it's written
     // (its document is the file replaced); one with unsaved changes isn't saved over, which would
     // leave its changes on a file that's gone (the tablet tabs' rename keeps the same rule).
-    let other = to.as_ref().and_then(|p| {
-        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        s.tabs.iter().enumerate().find(|&(j, t)| j != i && t.path == p).map(|(_, t)| (t.id, t.edit.dirty()))
-    });
-    if let Some((_, true)) = other {
+    let others: Vec<(u64, bool)> = to
+        .as_ref()
+        .map(|p| {
+            let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            s.tabs.iter().enumerate().filter(|&(j, t)| j != i && t.path == p).map(|(_, t)| (t.id, t.edit.dirty())).collect()
+        })
+        .unwrap_or_default();
+    if others.iter().any(|&(_, dirty)| dirty) {
         let why = t::cant_save(to.as_deref().unwrap_or(Path::new("")).display(), t::save_as_open_elsewhere());
         crate::recovery::save_failed(s, i, &why);
         s.edit.error = Some(why);
@@ -1026,7 +1260,15 @@ fn save_to(s: &mut App, i: usize, to: Option<PathBuf>, over: bool) -> bool {
     crate::scan::text_layers(s, i);
     let tab = &mut s.tabs[i];
     let ed = tab.edit.editor.as_ref().expect("editor");
-    let (id, texts) = (tab.id, ed.doc.history().iter().any(|o| matches!(o, Op::EditText { .. } | Op::EditBlock { .. } | Op::CloseUp { .. })));
+    let id = tab.id;
+    // Save As can point back at the signed file, including through a symlink or "..".
+    // Check after committing typing, scripts and OCR, before even the redaction writer.
+    if tab.edit.signed && (over || ed.rebased || tab.damaged.is_some() || ed.doc.requires_signed_copy())
+        && (in_place || std::fs::canonicalize(&path).is_ok_and(|p| p == tab.path))
+    {
+        s.edit.signed_save = Some(id);
+        return false;
+    }
     let redacted = ed.doc.history().iter().any(|o| matches!(o, Op::Redact { .. }));
     let whole = ed.rebased || tab.damaged.is_some();
     let saved_file = ed.saved_file;
@@ -1052,15 +1294,20 @@ fn save_to(s: &mut App, i: usize, to: Option<PathBuf>, over: bool) -> bool {
         }
     };
     s.edit.error = None;
-    if let Some((other, _)) = other {
+    for (other, _) in others {
         s.close_tab_id(other);
     }
     let Some(i) = s.tabs.iter().position(|t| t.id == id) else { return true };
-    // (A signed file is appended to: text replaced stays in it, and that's said.)
-    text_edit::saved(s, id, texts, mode == "incremental");
+    s.edit.signed_save = None;
+    text_edit::saved(s, id);
     crate::recovery::saved(s, i);
     if std::mem::take(&mut s.tabs[i].edit.untitled) {
         image_pages::forget(&s.tabs[i].path);
+    }
+    if s.tabs[i].edit.signed && mode == "rewrite" {
+        // The copy has empty signature fields. Reload its widgets and appearances too.
+        reload::from_disk(s, i, path);
+        return true;
     }
     if redacted {
         // What redactions removed is gone once saved, as their confirmation says: the history
@@ -1078,11 +1325,19 @@ fn save_to(s: &mut App, i: usize, to: Option<PathBuf>, over: bool) -> bool {
         // The file as this save left it, appended or whole: the next save over it knows it as
         // its own (`EditDoc::file_fits`), not another app's.
         ed.mark_saved(mode == "rewrite", file_stamp(&path));
+        #[cfg(feature = "fs")]
+        {
+            // Capture it as an owned snapshot now, never by mapping or re-reading a potentially replaced path.
+            ed.saved_pdf = Some(crate::files::open_tab(&path, document::password(&path).as_deref()));
+            forms::refresh_targets(ed, &path, &mut tab.edit.fields);
+        }
     }
     if tab.path != path {
         tab.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         tab.path = path;
     }
+    #[cfg(feature = "fs")]
+    s.watcher.follow(tab, crate::files::watch::Stamp::read(&tab.path));
     // After the clean point: what the Did Save scripts change is an edit after the save.
     crate::js::did_save(s, i);
     s.mark_dirty();
@@ -1124,7 +1379,9 @@ pub(crate) fn not_saved(s: &mut App, path: &Path) {
 /// edits' history no longer describes): same pages, so everything rendered stays; the history
 /// starts again. A save keeps the editor instead (`save`).
 pub(crate) fn reopen(s: &mut App, i: usize, path: PathBuf) {
-    let Ok(doc) = crate::files::open_document(&path, document::password(&path).as_deref()) else { return };
+    #[cfg(feature = "fs")]
+    let stamp = crate::files::watch::Stamp::read(&path);
+    let Ok(doc) = crate::files::open_tab(&path, document::password(&path).as_deref()) else { return };
     s.edit.mk.picked = None;
     let tab = &mut s.tabs[i];
     tab.edit.revs = tab.edit.rev() + 1;
@@ -1135,7 +1392,11 @@ pub(crate) fn reopen(s: &mut App, i: usize, path: PathBuf) {
         tab.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         tab.path = path;
     }
+    #[cfg(feature = "fs")]
+    s.watcher.follow(tab, stamp);
     let n = doc.page_count();
+    tab.edit.signed = EditDoc::has_doc_mdp(&doc) || (doc.info().has_form && forms::load(&doc, &tab.path).2);
+    tab.edit.signed_dismissed = false;
     // The file written reads without repairs (or, saved over a damaged one, is checked again).
     tab.damaged = None;
     let old = tab.doc.replace(doc.clone());
@@ -1167,81 +1428,18 @@ pub(crate) fn reopen(s: &mut App, i: usize, path: PathBuf) {
     crate::tiles::sync(s);
 }
 
-/// Reload tab `i` from disk after discarding local edits against an externally modified file.
-/// Unlike `reopen`, pages may have been added, removed, resized or rewritten by another app, so
-/// all derived state (CPU/GPU tiles, thumbnails, OCR, layout, outline, form fields, search) is
-/// discarded and rebuilt from the fresh document.
-pub(crate) fn reload(s: &mut App, i: usize, path: PathBuf) {
-    let Ok(doc) = crate::files::open_document(&path, document::password(&path).as_deref()) else { return };
-    let (viewport, scale) = (s.viewport, s.scale);
-    let Some(tab_id) = s.tabs.get(i).map(|t| t.id) else { return };
-    markup::discard_note(s);
-    if s.edit.fm.focus.is_some_and(|f| f.0 == tab_id) {
-        s.edit.fm.focus = None;
-    }
-    text_edit::discard_tab(s, tab_id);
-    text_box::discard_tab(s, tab_id);
-    s.edit.ol.selected = None;
-    s.edit.ol.renaming = None;
-    s.edit.ol.applied = None;
-    let (fields, scripts) = forms::load(&path);
-    let rows = crate::app::outline_rows(&doc.outline());
-    let sizes = Arc::new(doc.page_sizes());
-    let tab = &mut s.tabs[i];
-    tab.edit.revs = tab.edit.rev() + 1;
-    tab.edit.editor = None;
-    tab.edit.selected.clear();
-    tab.edit.anchor = None;
-    tab.edit.fields = fields;
-    s.agents.steps.remove(&tab.id);
-    if tab.path != path {
-        tab.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-        tab.path = path;
-    }
-    tab.damaged = None;
-    tab.outline = rows;
-    tab.ov.rebuild(&tab.outline, false);
-    let query = tab.search.query.clone();
-    tab.search.stop();
-    tab.search = crate::tab::Search::default();
-    let old = tab.doc.replace(doc.clone());
-    tab.scene3d.on_doc_change();
-    tab.js = Default::default();
-    if scripts {
-        crate::js::found(tab);
-    }
-    crate::js::opened(tab);
-    crate::repair::check(tab);
-    crate::media::replaced(&mut s.media, old.as_ref(), &doc);
-    let last = sizes.len().saturating_sub(1);
-    tab.view.selection = None;
-    tab.view.relay(sizes.clone(), |p| p.min(last), viewport, scale);
-    if let Some(v) = &mut tab.second {
-        let vp = if v.viewport[0] > 0.0 { v.viewport } else { viewport };
-        v.selection = None;
-        v.relay(sizes, |p| p.min(last), vp, scale);
-    }
-    if let Some(old) = old {
-        let o = old.id();
-        s.staged.retain(|k, _| k.doc != o);
-        s.renderer.forget(o);
-        if let Some(g) = &s.gpu {
-            g.forget(o);
-        }
-        s.tiles.retain(|k, _| k.doc != o);
-        s.edit.thumbs.retain(|k, _| k.doc != o);
-        s.ocr.forget(o);
-        s.prefetch.forget(o);
-        s.prefetched.retain(|(d, _)| *d != o);
-    }
-    if !query.trim().is_empty() {
-        s.start_search_in(i, query);
-    }
-    s.mark_dirty();
-    crate::tiles::sync(s);
-}
 
 pub fn save_as_dialog(s: &mut App, tx: &mut Tx) {
+    if s.tab().is_some_and(|t| t.edit.signed) && !commit_typing(s) {
+        return;
+    }
+    if let Some(tab) = s.tab()
+        && tab.edit.signed
+        && tab.edit.editor.as_ref().is_some_and(|e| e.rebased || e.doc.requires_signed_copy())
+    {
+        s.edit.signed_save = Some(tab.id);
+        return;
+    }
     save_as_then(s, tx, |_, _| {});
 }
 
@@ -1255,6 +1453,11 @@ pub fn save_as_then(s: &mut App, tx: &mut Tx, then: fn(&mut App, &mut Tx)) {
     let (id, name) = (tab.id, tab.path.file_name().map(|n| crate::files::pdf_file_name(&n.to_string_lossy())));
     // An untitled document's file is under the cache: the dialog starts where it likes.
     let (name, directory) = if tab.edit.untitled { (Some(crate::files::pdf_file_name(&tab.title)), None) } else { (name, tab.path.parent().map(Path::to_path_buf)) };
+    let name = if tab.edit.signed {
+        Some(t::signed_copy_name(tab.path.file_stem().unwrap_or_default().to_string_lossy()))
+    } else {
+        name
+    };
     let options = FileDialogOptions { title: t::save_as_title().into(), file_name: name, directory, ..Default::default() }.filter("PDF", &["pdf"]);
     crate::files::ask_save(tx, options, move |s: &mut App, target, tx| {
         if let Some(i) = s.tabs.iter().position(|t| t.id == id)
@@ -1270,6 +1473,33 @@ pub fn save_as_then(s: &mut App, tx: &mut Tx, then: fn(&mut App, &mut Tx)) {
 /// "Save changes to …?" while closing a tab or the window with unsaved edits.
 pub fn closing_dialog(s: &App, k: &rune_kit::Kit, layer: &mut Vec<rune::El>) {
     use rune_kit::{Button, ButtonVariant, Dialog};
+    if let Some(id) = s.edit.signed_save
+        && let Some(tab) = s.tabs.iter().find(|t| t.id == id)
+    {
+        let cancel = |s: &mut App| {
+            s.edit.signed_save = None;
+            cancel_closing(s);
+        };
+        let actions = row().w_full().padding(16.0).gap(8.0).child(rune::el().grow(1.0))
+            .child(Button::new(t::cancel()).variant(ButtonVariant::Ghost).on_press(cancel).build(k).key("signed-cancel"))
+            .child(Button::new(t::save_copy()).variant(ButtonVariant::Submit).shortcut("↩")
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    let Some(i) = s.tabs.iter().position(|t| t.id == id) else { return };
+                    s.activate(i);
+                    save_as_then(s, tx, |s, tx| {
+                        if let Some(closing) = s.edit.closing.take() {
+                            go_on(s, closing, tx);
+                        }
+                    });
+                }).build(k).key("signed-save-copy").default_button());
+        let mut dialog = Dialog::new("signed-save", t::save_changes(&tab.title)).close_button(false)
+            .description(t::signed_save_about()).width(440.0).fit().open(true).on_close(cancel);
+        if let Some(e) = &s.edit.error {
+            dialog = dialog.child(row().w_full().px(16.0).child(crate::chrome::inline_error("signed-error", e.clone(), k).grow(1.0)));
+        }
+        dialog.child(actions).build(k, layer);
+        return;
+    }
     let Some(closing) = s.edit.closing else { return };
     // Its Save met a file another app changed: that question first (recovery::changed_dialog).
     if s.recovery.changed.is_some() {
@@ -1298,6 +1528,7 @@ pub fn closing_dialog(s: &App, k: &rune_kit::Kit, layer: &mut Vec<rune::El>) {
 /// Cancel an in-progress close or quit sequence, preserving any tabs that were temporarily skipped
 /// via "Don't Save" so they remain dirty with their recovery journals intact.
 pub(crate) fn cancel_closing(s: &mut App) {
+    s.rail.closing.clear();
     s.edit.discarding.clear();
     if matches!(s.edit.closing.take(), Some(Closing::Quit)) {
         crate::updater::view::quit_cancelled(s);
@@ -1323,22 +1554,41 @@ fn finish_discards(s: &mut App) {
     }
 }
 
-/// Closing tab `i` with unsaved changes asks first: true when it asked (or blocked on an
-/// uncommitted edit that refused to commit).
+/// Repeated requests while waiting for a provider need only one continuation. A
+/// window close includes its tabs, and a quit includes the window.
+fn defer_for_signing(s: &mut App, request: Closing) -> bool {
+    if !sign::saving(s) {
+        return false;
+    }
+    let closing = match (s.edit.after_signing.take().map(|(action, _)| action), request) {
+        (Some(Closing::Quit), _) | (_, Closing::Quit) => Closing::Quit,
+        (Some(Closing::Window), _) | (_, Closing::Window) => Closing::Window,
+        (_, tab) => tab,
+    };
+    // A group close clears its queue when a tab stays open without a save prompt.
+    // Keep it with the signing job so only a successful save resumes the group.
+    s.edit.after_signing = Some((closing, std::mem::take(&mut s.rail.closing)));
+    true
+}
+
+/// Closing tab `i` with unsaved changes asks first. True if blocked or deferred.
 pub fn ask_before_closing(s: &mut App, i: usize) -> bool {
     if i == s.active && !commit_typing(s) {
         return true;
     }
-    match s.tabs.get(i) {
-        Some(t) if t.edit.dirty() => {
-            s.edit.closing = Some(Closing::Tab(t.id));
-            if i != s.active {
-                s.activate(i);
-            }
-            true
-        }
-        _ => false,
+    let Some(tab) = s.tabs.get(i) else { return false };
+    let closing = Closing::Tab(tab.id);
+    let dirty = tab.edit.dirty();
+    if defer_for_signing(s, closing) {
+        return true;
     }
+    if dirty {
+        s.edit.closing = Some(closing);
+        if i != s.active {
+            s.activate(i);
+        }
+    }
+    dirty
 }
 
 /// The window's close button: commit active typing, then ask when any tab has unsaved changes.
@@ -1346,7 +1596,7 @@ pub fn on_close_request(s: &mut App, _tx: &mut Tx) -> rune::CloseResponse {
     if s.edit.closing.is_none() {
         s.edit.discarding.clear();
     }
-    if !commit_typing(s) {
+    if !commit_typing(s) || defer_for_signing(s, Closing::Window) {
         return rune::CloseResponse::Defer;
     }
     match next_unsaved(s) {
@@ -1372,6 +1622,9 @@ pub fn on_quit_request(s: &mut App, _tx: &mut Tx) -> rune::QuitResponse {
         crate::updater::view::quit_cancelled(s);
         return rune::QuitResponse::Defer;
     }
+    if defer_for_signing(s, Closing::Quit) {
+        return rune::QuitResponse::Defer;
+    }
     match next_unsaved(s) {
         Some(i) => {
             s.edit.closing = Some(Closing::Quit);
@@ -1390,6 +1643,7 @@ pub fn on_quit_request(s: &mut App, _tx: &mut Tx) -> rune::QuitResponse {
 pub fn settle(s: &mut App, save_first: Option<bool>, tx: &mut Tx) {
     let Some(closing) = s.edit.closing.take() else { return };
     let Some(keep) = save_first else {
+        s.rail.closing.clear();
         s.edit.discarding.clear();
         if matches!(closing, Closing::Quit) {
             crate::updater::view::quit_cancelled(s);
@@ -1398,11 +1652,15 @@ pub fn settle(s: &mut App, save_first: Option<bool>, tx: &mut Tx) {
     };
     let Some(i) = asked(s, closing) else { return };
     if keep && (s.tabs[i].edit.untitled || !crate::files::has_place(&s.tabs[i].path)) {
-        // Where to, first; the closing goes on once it's saved (cancelling keeps the tab).
+        // Where to, first; the closing goes on once it's saved (cancelling keeps the tab). A
+        // cancelled picker never calls back, so the rest of a closing group waits with the
+        // callback rather than in `rail.closing`, where a later close would pick it up.
         let id = s.tabs[i].id;
+        let queue = std::mem::take(&mut s.rail.closing);
         let options = FileDialogOptions { title: t::save_as_title().into(), file_name: Some(crate::files::pdf_file_name(&s.tabs[i].title)), ..Default::default() }.filter("PDF", &["pdf"]);
         crate::files::ask_save(tx, options, move |s: &mut App, target, tx| {
             if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
+                s.rail.closing = queue;
                 if save(s, i, Some(crate::files::path_of(&target))) {
                     go_on(s, closing, tx);
                 } else if !crate::scan::defer_closing(s, id, closing) {
@@ -1444,8 +1702,16 @@ pub fn settle(s: &mut App, save_first: Option<bool>, tx: &mut Tx) {
 /// Closing or quitting goes on after the tab it asked about is saved or let go: the next edited
 /// tab is asked about, or the tab, the window or the app closes.
 pub fn go_on(s: &mut App, closing: Closing, tx: &mut Tx) {
+    if defer_for_signing(s, closing) {
+        return;
+    }
     match closing {
-        Closing::Tab(id) => s.close_tab_id(id),
+        Closing::Tab(id) => {
+            s.close_tab_id(id);
+            if !s.tabs.iter().any(|t| t.id == id) {
+                crate::groups::continue_close(s);
+            }
+        }
         // The window asks about each edited tab in turn.
         Closing::Window => match next_unsaved(s) {
             Some(next) => {
@@ -1493,7 +1759,7 @@ mod tests {
         let doc = edit::open(Arc::new(Bytes::Owned(edit::blank_pdf(200.0, 300.0))), None, None).unwrap();
         let base = doc.engine_document(0).unwrap();
         let (keys, ckeys) = (doc.page_keys(), doc.content_keys());
-        TabEdit { editor: Some(Editor { doc, base, saved: 0, rebased: false, saved_file: None, keys, ckeys, groups: Vec::new() }), ..Default::default() }
+        TabEdit { editor: Some(Editor::new(doc, base, keys, ckeys)), ..Default::default() }
     }
 
     /// Save As over a file another tab shows: that tab closes when it's clean (one file, one tab;
@@ -1608,6 +1874,125 @@ mod tests {
 
     #[cfg(feature = "fs")]
     fn form_pdf() -> Vec<u8> {
+        form_with_field(b"<< /FT /Tx /T (name) /V () /Type /Annot /Subtype /Widget /Rect [20 10 120 30] /P 3 0 R >>")
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn signed_text_edits_leave_the_original_and_save_a_copy() {
+        let dir = test_dir("signed");
+        let original = dir.join("original.pdf");
+        let copy = dir.join("copy.pdf");
+        let bytes = form_with_field(b"<< /FT /Sig /T (Signature) /V << /Type /Sig /SubFilter /ETSI.CAdES.detached /ByteRange [0 10 20 10] /Contents <0102> >> /Type /Annot /Subtype /Widget /Rect [20 10 120 30] /P 3 0 R >>");
+        std::fs::write(&original, &bytes).unwrap();
+        let mut s = crate::app::init_headless();
+        s.tabs.clear();
+        s.open_path(original.clone());
+        assert!(s.tabs[0].edit.signed);
+        let doc = &mut super::editor(&mut s).unwrap().doc;
+        doc.apply(Op::EditText { page: 0, index: 0, text: "New line".into(), font: None }).unwrap();
+        assert!(!save(&mut s, 0, None));
+        assert_eq!(s.edit.signed_save, Some(s.tabs[0].id));
+        assert!(s.tabs[0].edit.dirty());
+        assert!(!save(&mut s, 0, Some(original.clone())));
+        std::fs::copy(&original, &copy).unwrap();
+        assert!(save(&mut s, 0, Some(copy.clone())));
+        assert!(s.edit.signed_save.is_none());
+        assert!(!s.tabs[0].edit.dirty());
+        assert_eq!(s.tabs[0].path, copy);
+        assert!(!s.tabs[0].edit.signed);
+        super::editor(&mut s).unwrap().doc.apply(Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+        assert!(save(&mut s, 0, None), "the rewritten copy can be saved again");
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
+        let edited = edit::open(Arc::new(Bytes::Owned(std::fs::read(copy).unwrap())), None, None).unwrap();
+        assert_eq!(edited.signatures(), 0);
+        assert_eq!(edit::text::runs(&edited, 0).unwrap()[0].text, "New line");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An image copied in one document pastes into another: ⌘C on the image picked in the first,
+    /// then ⌘V in the second, here with nothing on the system's clipboard (as headless), from the
+    /// copy kept. It lands as one edit, undone and redone, its pixels as copied; the signed second
+    /// document keeps its original and saves a copy; copying text drops the image kept.
+    #[cfg(feature = "fs")]
+    #[test]
+    fn an_image_copied_in_one_document_pastes_into_another() {
+        use super::picture::{self, Pick};
+        let dir = test_dir("paste-image");
+        let (a, b) = (dir.join("a.pdf"), dir.join("b.pdf"));
+        let pixels: Vec<u8> = (0..6u8).flat_map(|i| [40 * i, 255 - 40 * i, 7 * i]).collect();
+        let mut png = Vec::new();
+        {
+            let mut e = ::png::Encoder::new(&mut png, 3, 2);
+            e.set_color(::png::ColorType::Rgb);
+            e.write_header().unwrap().write_image_data(&pixels).unwrap();
+        }
+        let input = edit::ImageInput { name: "p.png".into(), bytes: png };
+        let doc = edit::images_to_pdf(&[input], edit::PageSize::Fixed { w: 300.0, h: 300.0, margin: 0.0 }).unwrap();
+        std::fs::write(&a, doc.to_bytes(&SaveOptions::default()).unwrap()).unwrap();
+        let signed = form_with_field(b"<< /FT /Sig /T (Signature) /V << /Type /Sig /SubFilter /ETSI.CAdES.detached /ByteRange [0 10 20 10] /Contents <0102> >> /Type /Annot /Subtype /Widget /Rect [20 10 120 30] /P 3 0 R >>");
+        std::fs::write(&b, &signed).unwrap();
+        let mut s = crate::app::init_headless();
+        s.tabs.clear();
+        s.open_path(a);
+        s.open_path(b.clone());
+        let mut tx = rune::Tx::default();
+        // Picked in the first (the Edit text tool's pick of an image the page draws), copied.
+        s.activate(0);
+        super::editor(&mut s).unwrap();
+        picture::pick(&mut s, 0, Pick::Drawn(0));
+        assert!(crate::commands::by_id("copy-picked-image").unwrap().is_enabled(&s));
+        picture::copy(&mut s, &mut tx);
+        assert_eq!(crate::reading::images::pill(&s).as_deref(), Some(t::image_copied()));
+        let (kept, _) = s.edit.pi.clip.clone().expect("the image copied is kept");
+        let mut r = ::png::Decoder::new(std::io::Cursor::new(kept.as_slice())).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (3, 2));
+        // Pasted in the second, as ⌘V does with no field focused. The pick was the first's.
+        s.activate(1);
+        assert!(picture::current(&s).is_none());
+        assert!(s.tabs[1].edit.signed);
+        picture::on_paste(&mut s, &rune::ClipboardContent::default(), &mut tx);
+        let added = |s: &App| edit::picture::placed(&s.tabs[1].edit.editor.as_ref().unwrap().doc, 0).unwrap();
+        let placed = added(&s);
+        assert_eq!(placed.len(), 1, "the image is on the page");
+        assert_eq!(s.edit.pi.picked, Some((0, Pick::Added(placed[0].id.clone()))), "picked, to be moved");
+        // At its size on the first page (300 × 200), at most half the 200 × 120 page.
+        let r = placed[0].rect;
+        assert!(((r[2] - r[0]) - 90.0).abs() < 0.01 && ((r[3] - r[1]) - 60.0).abs() < 0.01, "{r:?}");
+        // The page draws the pixels copied.
+        let shown = s.tabs[1].doc.clone().unwrap();
+        let insp = reader_ops::inspect::Inspector::from_document(&shown).unwrap();
+        let hit = insp.page_image_hits(0).unwrap().pop().expect("the page draws it");
+        match insp.extract_image(0, &hit.info.id, reader_ops::inspect::ExtractMode::Decoded, None).unwrap().unwrap().1 {
+            reader_ops::inspect::PixelData::Raw { width, height, channels, data } => {
+                assert_eq!((width, height, channels), (3, 2, 3));
+                assert_eq!(data, pixels);
+            }
+            _ => panic!("decoded pixels"),
+        }
+        super::undo(&mut s);
+        assert!(added(&s).is_empty(), "undo takes it off");
+        super::redo(&mut s);
+        assert_eq!(added(&s).len(), 1, "redo puts it back");
+        // Signed: the original stays, the save asks for a copy.
+        assert!(!save(&mut s, 1, None));
+        assert_eq!(s.edit.signed_save, Some(s.tabs[1].id));
+        assert_eq!(std::fs::read(&b).unwrap(), signed);
+        // Text selected: ⌘C copies the text, and a paste no longer brings the image back.
+        s.edit.signed_save = None;
+        s.select_all();
+        assert!(!crate::commands::by_id("copy-picked-image").unwrap().is_enabled(&s));
+        s.copy();
+        assert!(s.edit.pi.clip.is_none());
+        picture::on_paste(&mut s, &rune::ClipboardContent::default(), &mut tx);
+        assert_eq!(added(&s).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "fs")]
+    fn form_with_field(field: &[u8]) -> Vec<u8> {
         let content = b"BT /F1 12 Tf 20 95 Td (First line of paragraph) Tj ET\nBT /F1 12 Tf 20 81 Td (Second line of paragraph) Tj ET\n";
         let content_obj = format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), String::from_utf8_lossy(content));
         let objs: &[&[u8]] = &[
@@ -1615,7 +2000,7 @@ mod tests {
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 120] >>",
             b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 6 0 R >> >> /Annots [5 0 R] >>",
             content_obj.as_bytes(),
-            b"<< /FT /Tx /T (name) /V () /Type /Annot /Subtype /Widget /Rect [20 10 120 30] /P 3 0 R >>",
+            field,
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         ];
         let mut out = b"%PDF-1.7\n".to_vec();
@@ -1698,8 +2083,7 @@ mod tests {
         let mut s = crate::app::init_headless();
         s.tabs.clear();
         s.open_path(path.clone());
-        let fields = forms::load(&path).0;
-        s.tabs[0].edit.fields = fields;
+
         let id = s.tabs[0].id;
         assert!(!s.tabs[0].edit.dirty());
 
@@ -1752,7 +2136,7 @@ mod tests {
 
         // Another app overwrites the file with a 2-page PDF.
         std::fs::write(&path, two_page_pdf()).unwrap();
-        reload(&mut s, 0, path.clone());
+        assert!(reload::from_disk(&mut s, 0, path.clone()));
 
         assert_eq!(s.tabs[0].doc.as_ref().unwrap().page_count(), 2);
         assert_eq!(s.tabs[0].view.layout.len(), 2, "layout must reflect reloaded page count");

@@ -17,7 +17,6 @@ use rune_kit::glyphs;
 use rune_theme_opencode::icons as ic;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// What a menu is called in the current language. The ids stay English: the macOS menu bar
@@ -53,13 +52,6 @@ fn on_top(id: &str) -> bool {
     TOP.iter().any(|g| g.iter().any(|(t, _)| *t == id)) || QUIT.contains(&id)
 }
 
-/// The running app, to put changed shortcuts in its menu bar (`refresh`).
-static HANDLE: OnceLock<rune::AppHandle<App>> = OnceLock::new();
-
-pub fn set_handle(h: rune::AppHandle<App>) {
-    let _ = HANDLE.set(h);
-}
-
 /// The menu bar wants building again (`sync`): a shortcut, a language or an item's words changed.
 static STALE: AtomicBool = AtomicBool::new(false);
 /// What the menu bar was last built from (`shown`); 0 before it was.
@@ -69,7 +61,7 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 /// (`sync`). The ≡ menu reads them as it opens.
 pub fn refresh() {
     STALE.store(true, Ordering::Relaxed);
-    if let Some(h) = HANDLE.get() {
+    if let Some(h) = crate::WINDOW_HANDLE.get() {
         h.wake();
     }
 }
@@ -83,6 +75,14 @@ fn shown(s: &App) -> u64 {
     }
     s.dark_pages().hash(&mut h);
     s.recent.hash(&mut h);
+    // The tab commands' titles and whether they show follow these.
+    s.tab_layout.vertical.hash(&mut h);
+    s.tab_layout.pinned.hash(&mut h);
+    s.tab().and_then(|t| t.group).hash(&mut h);
+    for g in &s.tab_groups {
+        g.id.hash(&mut h);
+        g.collapsed.hash(&mut h);
+    }
     h.finish() | 1
 }
 
@@ -98,7 +98,7 @@ pub fn sync(s: &App) {
         return;
     }
     STALE.store(false, Ordering::Relaxed);
-    if let Some(h) = HANDLE.get()
+    if let Some(h) = crate::WINDOW_HANDLE.get()
         && let Err(e) = h.set_menu(items(Some(s)))
     {
         tracing::warn!("can't update the menu bar: {e}");
@@ -128,8 +128,12 @@ fn name_and_folder(path: &Path) -> (String, String) {
 /// The macOS menu bar, its items enabled as `s` has them (all of them before there's a state).
 pub fn items(s: Option<&App>) -> Vec<MenuItem<App>> {
     let on = |c: &Command| s.is_none_or(|s| c.is_enabled(s));
+    let title = |c: &'static Command| match s {
+        Some(s) => c.title_for(s),
+        None => c.title(),
+    };
     // Picked, it runs as from the palette (`Command::run`): only if it still can.
-    let run = |c: &'static Command| MenuItem::with_action(c.title(), move |s: &mut App, tx: &mut Tx| c.run(s, tx)).id(c.id()).keys_first();
+    let run = |c: &'static Command| MenuItem::with_action(title(c), move |s: &mut App, tx: &mut Tx| c.run(s, tx)).id(c.id()).keys_first();
     let recent = |c: &'static Command| {
         let files = s.map_or(&[][..], |s| s.recent.as_slice()).iter().enumerate().map(|(i, path)| {
             let open = path.clone();
@@ -200,7 +204,7 @@ pub fn popup(s: &App) -> Vec<Row> {
     let item_of = |i: usize, c: &Command| {
         // Undo names an agent's edit while one is next (agents.rs). macOS's Edit ▸ Undo is
         // AppKit's own item, which the table can't retitle: there the strip's Undo its changes does.
-        let title = (c.id() == "undo").then(crate::agents::undo_title_now).flatten().unwrap_or_else(|| c.title().to_string());
+        let title = (c.id() == "undo").then(crate::agents::undo_title_now).flatten().unwrap_or_else(|| c.title_for(s).to_string());
         let item = Item::new(i.to_string(), title).shortcut_of(c.id());
         if c.id() == "dark-pages" {
             return item.checked(s.dark_pages());

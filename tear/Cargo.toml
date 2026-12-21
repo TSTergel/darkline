@@ -36,6 +36,7 @@ reader-ops = { debug = "line-tables-only" }
 reader-render-3d = { debug = "line-tables-only" }
 reader-rune-view = { debug = "line-tables-only" }
 reader-scan = { debug = "line-tables-only" }
+reader-sign = { debug = "line-tables-only" }
 reader-view-core = { debug = "line-tables-only" }
 
 [dependencies]
@@ -43,19 +44,27 @@ reader-mobile-view = { path = "../crates/mobile-view", features = ["headless"] }
 reader-core = { path = "../crates/core" }
 # The real desktop app (its state, view and Rune wiring), which the desktop-ui suite drives
 # through Rune's headless runtime. No GPU: the page path is the CPU one.
-reader-desktop = { path = "../apps/desktop", default-features = false, features = ["fs", "threads", "system-fonts"] }
+reader-desktop = { path = "../apps/desktop", default-features = false, features = ["fs", "threads", "system-fonts", "printing"] }
 reader-rune-view = { path = "../crates/rune-view", default-features = false, features = ["threads", "system-fonts"] }
 # The 3D scene, viewer and software rasteriser the pdf3d suite drives.
 reader-3d = { path = "../crates/pdf3d" }
+# Live handwriting frames, CPU/GPU material ink and its readback in the ink-materials suite.
+reader-ink = { path = "../crates/ink" }
+reader-ink-gpu = { path = "../crates/ink-gpu" }
+wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "892bf014b868f1ff94fcc1f7cd89a0034f00f3ae", default-features = false, features = ["metal-backend"] }
 # The phones' C interface (its library is `reader`).
 reader-ffi = { path = "../crates/ffi" }
 reader-js = { path = "../crates/js" }
+# The confined plugin engine and transport the plugins suite drives directly.
+reader-plugins = { path = "../crates/plugins", features = ["engine"] }
 reader-mcp = { path = "../crates/mcp" }
-reader-ops = { path = "../crates/ops" }
+reader-ops = { path = "../crates/ops", features = ["signing"] }
 reader-export = { path = "../crates/export", features = ["images"] }
 reader-scan = { path = "../crates/scan" }
 # The fake eSCL scanner's pages (crates/scan/dev/escl_fake.rs).
 jpeg-encoder = "0.6"
+# The plugins suite decodes the engine's straight-alpha PNG surfaces.
+png = "0.18"
 # The safety suite's Flate bomb: compressed once, refused at the decode cap.
 flate2 = { version = "1", features = ["zlib-rs"] }
 tear-host = { git = "ssh://git@github.com/anomalyco/tear.git", rev = "e2fa2f3b438e4663fa88382de29234bbdda51a90" }
@@ -80,3 +89,5 @@ hayro-cmap = { path = "../vendor/hayro-cmap" }
 hayro-jpeg2000 = { path = "../vendor/hayro-jpeg2000" }
 hayro-jbig2 = { path = "../vendor/hayro-jbig2" }
 zune-jpeg = { path = "../vendor/zune-jpeg" }
+p12-keystore = { path = "../vendor/p12-keystore" }
+pkcs12 = { path = "../vendor/pkcs12" }

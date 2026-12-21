@@ -160,15 +160,13 @@ pub fn viewport_in(window: (f32, f32), sidebar: bool, row: bool) -> [f32; 2] {
 /// The viewport's layout report arrives a frame after a window resize. The ordinary
 /// reader has fixed chrome, so commit its new pane sizes before that frame paints
 /// (the same mount phase as the presentation stage). Wrapping rows need measurement.
-fn resize(s: &App, window: (f32, f32), sidebar: bool, notes: bool) -> Option<El> {
+fn resize(s: &App, window: (f32, f32), sidebar: bool, right_width: f32) -> Option<El> {
     let tab = s.tab()?;
     if s.canvas[0] <= 0.0 || tab.doc.is_none() || tab.reading.on {
         return None;
     }
     let mut canvas = viewport_in(window, sidebar, false);
-    if notes {
-        canvas[0] -= SIDEBAR_W - INSET;
-    }
+    canvas[0] -= (right_width - INSET).max(0.0);
     if (canvas[0] - s.canvas[0]).abs() <= 0.5 && (canvas[1] - s.canvas[1]).abs() <= 0.5 {
         return None;
     }
@@ -272,6 +270,44 @@ pub fn tab_bar(s: &App, k: &Kit, insets: rune::ChromeInsets, strip_w: Option<f32
         // Under a native frame (X11, KDE) the tabs sit centred in the band.
         _ => (0.0, 8.0),
     };
+    let bar = WindowTitlebar::from_insets(insets)
+        .key("tabs")
+        // The same height under every frame, so the view below starts where `viewport_in` says.
+        .height(TITLEBAR_H)
+        .top_padding(row_pad)
+        .leading_padding(leading_pad)
+        // Right to left the tabs run from the right; the room for the window's own controls stays on their side.
+        .direction(crate::i18n::direction())
+        .fill(c.bg_deep);
+    // The app's menu at the row's start on every OS, after the traffic lights on macOS (`menu::popup`).
+    let bar = bar.leading(crate::rail::leading(s, k, menu_button(s, k)));
+    let bar = if s.tab_layout.vertical {
+        bar.center(text(s.tab().map_or_else(String::new, |tab| tab.title.clone())).font(k.ty.ui_medium).color(c.text_base).truncate_middle())
+    } else {
+        bar.tabs(strip(s, k, strip_w, false, false))
+    };
+    // A landmark, so F6 reaches it: the tab bar, the toolbar, the sidebar and the pages, top to
+    // bottom as the window shows them (as a toolbar only Tab did).
+    bar.build(k).role("navigation").label(t::tabs()).on_secondary_press(crate::rail::context)
+}
+
+// Long course handouts often share both ends. Keep the distinguishing last segment
+// when even middle truncation would hide the lecture number. The tooltip keeps the full name.
+fn distinct_title<'a>(title: &'a str, tabs: &[Tab], vertical: bool, width: f32) -> &'a str {
+    if tabs.len() < 2 || (vertical && title.chars().count() as f32 * 7.0 <= width - 70.0) {
+        return title;
+    }
+    if let Some((prefix, tail)) = title.rsplit_once(" - ")
+        && !tail.is_empty() && prefix.len() >= 8
+        && tabs.iter().any(|tab| tab.title != title && tab.title.starts_with(prefix))
+    {
+        return tail;
+    }
+    title
+}
+
+pub(crate) fn strip(s: &App, k: &Kit, strip_w: Option<f32>, vertical: bool, compact: bool) -> El {
+    let c = &k.c;
     let ids: Vec<String> = s.tabs.iter().map(|t| t.id.to_string()).collect();
     let active = s.tabs.get(s.active).map(|t| t.id.to_string());
     // A split's other pane: its tab drawn as hovered, next to the focused one (one group).
@@ -287,21 +323,35 @@ pub fn tab_bar(s: &App, k: &Kit, insets: rune::ChromeInsets, strip_w: Option<f32
         };
         let tab_id = tab.id;
         let grouped = paired == Some(tab_id);
+        let in_pair = grouped || (paired.is_some() && s.tab().is_some_and(|t| t.id == tab_id));
         // The speaker button must stay out of `lead()`, which hides its avatar from the
         // accessibility tree; it is painted over a transparent spacer in `decorate` instead.
         let audio_mark = crate::media::tab_mark(s, tab_id, k);
-        let item = TabItem::new(id.as_str(), tab.title.as_str());
+        let label = distinct_title(&tab.title, &s.tabs, vertical, s.tab_layout.width);
+        let item = TabItem::new(id.as_str(), if vertical { "" } else { label })
+            .drag_out(!s.tab_groups.is_empty()).help(tab.title.clone());
         // Playing/muted audio icon on the tab (or an agent working in it), seen from any tab.
         let item = match (&audio_mark, crate::agents::view::tab_mark(s, tab_id, k)) {
             (Some(_), _) => item.avatar(el().size(k.text_size(16.0), k.text_size(16.0))),
             (None, Some(mark)) => item.avatar(mark),
-            (None, None) => item.icon(&ic::FILE_DOCUMENT),
+            (None, None) => item.icon(if in_pair { &ic::SPLIT } else { &ic::FILE_DOCUMENT }),
         };
         item
             .status(status)
             .decorate(move |e: El, density: TabDensity| {
                 let e = e.on_secondary_press(move |s: &mut App, p: PointerPress, tx: &mut Tx| tab_menu(s, tab_id, p, tx));
+                let e = crate::rail::decorate(s, e, tab_id, vertical, k);
+                let e = if vertical {
+                    let mut e = e.label(tab.title.clone());
+                    if !compact {
+                        let (left, right) = (32.0, 26.0);
+                        let label = text(label.to_owned()).font(k.ty.ui_compact).color(if s.tab().is_some_and(|t| t.id == tab_id) { c.text_strong } else { c.text_base }).truncate_middle().w_full().a11y_hidden();
+                        e = e.child(row().pin(Some(left), Some(0.0), Some(right), Some(0.0)).center_y().child(label));
+                    }
+                    e
+                } else { e };
                 let e = match audio_mark {
+                    Some(mark) if vertical => e.child(row().pin(Some(7.0), Some(0.0), None, Some(0.0)).center_y().child(mark)),
                     Some(mark) => e.child(tab_audio_button(mark, density, k)),
                     None => e,
                 };
@@ -317,7 +367,15 @@ pub fn tab_bar(s: &App, k: &Kit, insets: rune::ChromeInsets, strip_w: Option<f32
         .build(k)
         .key("new-tab").preserve_focus_on_press(true);
     let words = TabWords { close: t::close_tab(), busy: t::tab_opening(), attention: t::tab_attention(), unread: t::tab_edited(), saved: t::image_saved(), failed: t::tab_failed() };
-    let strip = TabStrip::new(STRIP, TabOrientation::Horizontal)
+    let orientation = if vertical { TabOrientation::Vertical } else { TabOrientation::Horizontal };
+    let strip = TabStrip::new(STRIP, orientation)
+        .groups(crate::rail::headers(s, k, vertical, compact))
+        .on_group_press(|s: &mut App, id, _| {
+            if let Ok(id) = id.parse() { crate::groups::toggle_group(s, id); }
+        })
+        .on_group_reorder(|s: &mut App, r, _| {
+            if let Ok(id) = r.id.parse() { crate::groups::move_group(s, id, r.to); }
+        })
         .tabs(items)
         .active(active.as_deref())
         .viewport_width(strip_w)
@@ -342,22 +400,9 @@ pub fn tab_bar(s: &App, k: &Kit, insets: rune::ChromeInsets, strip_w: Option<f32
                 s.close_tab_id(id);
             }
         })
-        .on_reorder(|s: &mut App, r, _| s.move_tab(r.from, r.to))
-        .build(k);
-    let bar = WindowTitlebar::from_insets(insets)
-        .key("tabs")
-        // The same height under every frame, so the view below starts where `viewport_in` says.
-        .height(TITLEBAR_H)
-        .top_padding(row_pad)
-        .leading_padding(leading_pad)
-        // Right to left the tabs run from the right; the room for the window's own controls stays on their side.
-        .direction(crate::i18n::direction())
-        .fill(c.bg_deep);
-    // The app's menu at the row's start on every OS, after the traffic lights on macOS (`menu::popup`).
-    let bar = bar.leading(menu_button(s, k));
-    // A landmark, so F6 reaches it: the tab bar, the toolbar, the sidebar and the pages, top to
-    // bottom as the window shows them (as a toolbar only Tab did).
-    bar.tabs(strip).build(k).role("navigation").label(t::tabs())
+        .on_reorder(|s: &mut App, r, _| s.move_tab(r.from, r.to));
+    let strip = if vertical { strip.row_height(crate::rail::row_height()) } else { strip };
+    strip.build(k)
 }
 
 /// The tab's speaker button over the 16 pt spacer `lead()` reserves in its leading slot: the
@@ -422,11 +467,14 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
     let other = i != s.active && s.tab().is_some_and(|t| t.doc.is_some());
     let can_mute = tab_can_mute(s, id);
     let muted = crate::media::tab_muted(s, id);
+    // An untitled document lives only in the cache: nothing on disk to open again.
+    let can_duplicate = s.tabs[i].doc.is_some() && !s.tabs[i].edit.untitled;
     let rows = Rows::new()
         .item(Item::new("close", t::close_tab()).icon(&ic::CLOSE).shortcut_of("close-tab"))
         .item_if(n > 1, Item::new("others", t::close_other_tabs()))
         .item_if(i + 1 < n, Item::new("right", t::close_tabs_right()))
         .group()
+        .item_if(can_duplicate, Item::new("duplicate", t::duplicate_tab()))
         .item_if(
             can_mute,
             Item::new("mute-tab", if muted { t::unmute_tab() } else { t::mute_tab() })
@@ -435,14 +483,26 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
         .item_if(other, Item::new("split", t::open_in_split_view()).icon(&ic::SPLIT))
         .item_if(other, Item::new("compare", t::compare_with_current_tab()).icon(&ic::OUTLINE_PAIR))
         // A file on disk to show; the browser's are held in the page.
-        .item_if(cfg!(feature = "fs"), Item::new("reveal", reveal).icon(&ic::FOLDER))
+        .item_if(cfg!(feature = "fs"), Item::new("reveal", reveal).icon(&ic::FOLDER));
+    let rows = crate::groups::tab_items(s, id, rows).group()
+        .item(Item::new("orientation", crate::rail::orientation_label(s)).shortcut_of("toggle-vertical-tabs"))
         .done();
     crate::own_menu::open(s, t::close_tab(), rows, p, move |s, picked, tx| {
+        if picked == "orientation" {
+            crate::groups::toggle_vertical(s, tx);
+            return;
+        }
+        if crate::groups::pick(s, id, picked, tx) { return; }
         let at = s.tabs.iter().position(|t| t.id == id);
         let close: Vec<u64> = match (picked, at) {
             ("close", Some(_)) => vec![id],
             ("others", Some(_)) => s.tabs.iter().map(|t| t.id).filter(|t| *t != id).collect(),
             ("right", Some(i)) => s.tabs[i + 1..].iter().map(|t| t.id).collect(),
+            ("duplicate", Some(_)) => {
+                crate::settings::close(s);
+                s.duplicate_tab(id);
+                Vec::new()
+            }
             ("mute-tab", Some(_)) => {
                 crate::media::toggle_tab_mute(s, id);
                 Vec::new()
@@ -476,6 +536,14 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
 fn tool(glyph: &'static Icon, help: &str, keys: String) -> IconButton {
     IconButton::new(glyph).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Large).help(help.to_string()).shortcut(keys)
 }
+
+// A certificate ribbon indicates presence. A checkmark would imply successful verification.
+#[cfg(feature = "fs")]
+static SIGNATURES: Icon = Icon {
+    name: "certificate",
+    view: 16.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-linejoin="round"><path d="M7.5 11.5H1.5V2.5H14.5V7M3.5 5.5H9M3.5 8.5H6.5M9.5 11V14.5L11 13.5L12.5 14.5V11"/><circle cx="11" cy="9" r="2.5"/></g>"#,
+};
 
 /// A one-line field in the kit's look: the go-to-page box.
 fn field(key: &'static str, edit: &rune::TextEdit, placeholder: &str, w: f32, k: &Kit) -> El {
@@ -570,6 +638,17 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
                     .key("page").preserve_focus_on_press(true),
             );
         }
+        #[cfg(feature = "fs")]
+        if tab.edit.signed {
+            lead = lead.child(
+                tool(&SIGNATURES, t::sig_panel_view(), crate::keymap::label("signatures"))
+                    .label(t::sig_panel_view())
+                    .pressed(crate::signatures::shown(s))
+                    .on_press(crate::signatures::open)
+                    .build(k)
+                    .key("signatures").preserve_focus_on_press(true),
+            );
+        }
         // Reading mode, beside where the pages are.
         if !narrow {
             lead = lead.child(crate::reading::view::toggle(s, k, crate::tools::labels(s, k)));
@@ -583,7 +662,7 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
         if reading {
             trail = trail.child(crate::reading::view::aa_button(s, k));
         } else {
-        trail = trail.min_w(crate::tools::trail_w(s, k)).child(crate::arrange::button(s, k));
+        trail = trail.min_w(crate::tools::trail_w(s, k)).children(crate::edit::markup::width_button(s, k)).child(crate::arrange::button(s, k));
         if !narrow {
             trail = trail.child(tool(&ic::MINUS, t::zoom_out_help(), crate::keymap::label("zoom-out")).on_press(|s: &mut App| s.zoom_step(false)).build(k).key("zoom-out").preserve_focus_on_press(true));
         }
@@ -741,6 +820,7 @@ fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, 
         _ => None,
     };
     let fit = tab.view.fit;
+    let plugin_actions = if selected { crate::plugins::actions(s, crate::plugins::Hook::Selection) } else { Vec::new() };
     let mut rows = Rows::new().item_if(link.is_some(), Item::new("split", t::open_in_split_view()).icon(&ic::SPLIT));
     if selected {
         let color = s.edit.mk.color;
@@ -765,6 +845,12 @@ fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, 
                 }
             }
         }
+        if !plugin_actions.is_empty() {
+            rows = rows.group();
+            for action in &plugin_actions {
+                rows = rows.item(Item::new(action.key.clone(), action.label.clone()).icon(&ic::EXTENSIONS));
+            }
+        }
     } else {
         if image_hit.is_some() {
             rows = rows
@@ -774,8 +860,11 @@ fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, 
         }
         // Changing the page's own text, from where people look for it: on the text itself.
         let editable = edit_at.is_some() && crate::commands::by_id("edit-text").is_some_and(|c| c.is_enabled(s));
+        // An image copied here goes where the page was pressed (edit/picture.rs).
+        let paste = edit_at.is_some() && s.edit.pi.clip.is_some();
         rows = rows
             .group()
+            .item_if(paste, Item::new("paste-image", t::paste()).icon(&ic::PHOTO))
             .item_if(editable, Item::new("edit-text-here", t::markup_edit_text()).icon(&crate::edit::text_edit::ICON).shortcut_of("edit-text"))
             .item(Item::new("take-snapshot", t::take_snapshot()).icon(&crate::tools::SNAPSHOT).shortcut_of("take-snapshot"))
             .group()
@@ -784,39 +873,46 @@ fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, 
             .item(Item::new("width", t::fit_width()).checked(fit == Fit::Width).shortcut_of("fit-width"))
             .item(Item::new("page", t::fit_page()).checked(fit == Fit::Page).shortcut_of("fit-page"));
     }
-    crate::own_menu::open(s, t::copy(), rows.done(), at, move |s, picked, tx| match picked {
-        "split" => {
-            if let Some((page, top)) = link {
-                crate::split::open_link(s, page, top);
-            }
+    crate::own_menu::open(s, t::copy(), rows.done(), at, move |s, picked, tx| {
+        if let Some(action) = plugin_actions.iter().find(|a| a.key.as_str() == picked) {
+            crate::plugins::invoke(s, action, tx);
+            return;
         }
-        "copy-image" => {
-            if let Some(hit) = &image_hit {
-                crate::reading::images::copy_page_image(s, hit, tx);
+        match picked {
+            "split" => {
+                if let Some((page, top)) = link {
+                    crate::split::open_link(s, page, top);
+                }
             }
-        }
-        "save-image" => {
-            if let Some(hit) = &image_hit {
-                crate::reading::images::save_page_image(s, hit, tx);
+            "copy-image" => {
+                if let Some(hit) = &image_hit {
+                    crate::reading::images::copy_page_image(s, hit, tx);
+                }
             }
-        }
-        "width" => s.fit(Fit::Width),
-        "page" => s.fit(Fit::Page),
-        "edit-text-here" => {
-            if let Some((page, pt)) = edit_at {
-                crate::edit::markup::edit_text_at(s, page, pt);
+            "save-image" => {
+                if let Some(hit) = &image_hit {
+                    crate::reading::images::save_page_image(s, hit, tx);
+                }
             }
-        }
-        "take-snapshot" => crate::snapshot::open(s),
-        c if c.starts_with("colour-") => {
-            if let Ok(i) = c["colour-".len()..].parse::<usize>() {
-                s.edit.mk.color = i;
-                crate::edit::markup::command(s, crate::edit::markup::Tool::Highlight);
+            "paste-image" => crate::edit::picture::paste_at(s, edit_at, tx),
+            "take-snapshot" => crate::snapshot::open(s),
+            "width" => s.fit(Fit::Width),
+            "page" => s.fit(Fit::Page),
+            "edit-text-here" => {
+                if let Some((page, pt)) = edit_at {
+                    crate::edit::markup::edit_text_at(s, page, pt);
+                }
             }
-        }
-        id => {
-            if let Some(c) = crate::commands::by_id(id) {
-                c.run(s, tx);
+            c if c.starts_with("colour-") => {
+                if let Ok(i) = c["colour-".len()..].parse::<usize>() {
+                    s.edit.mk.color = i;
+                    crate::edit::markup::command(s, crate::edit::markup::Tool::Highlight);
+                }
+            }
+            id => {
+                if let Some(c) = crate::commands::by_id(id) {
+                    c.run(s, tx);
+                }
             }
         }
     });
@@ -973,9 +1069,10 @@ pub fn inline_error(key: &str, words: String, k: &Kit) -> El {
         .key(key.to_string())
         .role("alert")
         .gap(6.0)
+        // Center the 14 pt icon on the first 12 pt line, even when the message wraps.
         .items_start()
-        .child(icon(&ic::CIRCLE_EXCLAMATION, 14.0).color(c.danger.fg).mt(1.0))
-        .child(text(words).font(k.ty.small).color(c.danger.fg).wrap().shrink().min_w(0.0))
+        .child(icon(&ic::CIRCLE_EXCLAMATION, 14.0).color(c.danger.fg))
+        .child(text(words).font(k.ty.small).color(c.danger.fg).wrap().shrink().min_w(0.0).mt(1.0))
 }
 
 /// The last edit that failed atop a sidebar panel (Pages, Outline): the error's words and sign
@@ -1075,6 +1172,24 @@ pub fn below_find(s: &App) -> f32 {
 /// A notice about the document, not an error (repaired): under the top bar, over the pages'
 /// top, centred and 16 from the sides, below the find bar while that's open; neutral.
 pub fn top_notice(s: &App, p: El, k: &Kit) -> El {
+    #[cfg(feature = "fs")]
+    let p = if p.key_ref() == Some("signed-notice") {
+        if crate::signatures::shown(s) {
+            return el();
+        }
+        // Keep the notice's own dismissal action last.
+        let mut p = p;
+        let view = Button::new(t::sig_panel_view())
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(crate::signatures::open)
+            .build(capsule_kit(k.dark))
+            .key("signed-view");
+        p.children.insert(p.children.len().saturating_sub(1), view);
+        p
+    } else {
+        p
+    };
     let top = if s.search_open { below_find(s) } else { INSET };
     row().key("top-notice").pin(Some(0.0), Some(top), Some(0.0), None).px(16.0).justify_center().child(k.elevate(p, &k.elevation.floating))
 }
@@ -1243,14 +1358,23 @@ impl Countdown {
 
 /// The sidebar beside the frame: the pages (the editor's), or the outline, rune-kit's sidebar
 /// with the entry the reader is in selected.
+/// Whether `sidebar` shows anything: the reader asked for it and the document is open.
+pub fn sidebar_open(s: &App) -> bool {
+    s.sidebar && s.tab().is_some_and(|t| t.doc.is_some())
+}
+
 pub fn sidebar(s: &App, k: &Kit, dark: bool) -> Option<El> {
-    let tab = s.tab()?;
-    if !s.sidebar || tab.doc.is_none() {
+    if !sidebar_open(s) {
         return None;
     }
+    let tab = s.tab()?;
     // Reading mode: Contents.
     if tab.reading.on {
         return crate::reading::view::contents(s, k, dark);
+    }
+    // An enabled plugin's panel.
+    if s.edit.panel == crate::edit::Panel::Plugins && crate::plugins::has_panels(s) {
+        return Some(crate::edit::sidebar(s, k, dark, Some(crate::plugins::panel(s, k))));
     }
     // Comparing: the Changes list.
     if s.edit.panel == crate::edit::Panel::Changes && crate::compare::active(s) {
@@ -1599,8 +1723,23 @@ pub fn body(s: &App, k: &Kit, dark: bool, window: (f32, f32), body_y: f32, conte
     let shown = side.is_some();
     // Notes on the right (`edit::notes`), as the pages and outline are on the left.
     let notes = crate::edit::notes::sidebar(s, k);
-    let right = notes.is_some();
-    let resize = resize(s, window, shown, right);
+    let width = if notes.is_some() { SIDEBAR_W } else { 0.0 };
+    #[cfg(feature = "fs")]
+    let (notes, width) = if let Some(panel) = crate::signatures::panel(s, k) {
+        // A narrow frame cannot give up another column and still fit its toolbar.
+        let available = viewport_in(window, shown, false)[0];
+        let w = 356.0_f32.min((window.0 - INSET * 2.0).max(0.0));
+        if available - w < 460.0 {
+            let sheet = col().pin(None, Some(INSET), Some(INSET), Some(INSET)).w(w).fill(k.c.layer_01).radius(FRAME_RADIUS).child(panel);
+            (Some(k.elevate(sheet, &k.elevation.overlay)), 0.0)
+        } else {
+            (Some(panel.w(w)), w)
+        }
+    } else {
+        (notes, width)
+    };
+    let right = width > 0.0;
+    let resize = resize(s, window, shown, width);
     let edges = crate::viewer::edge_bars(s, window, body_y, right);
     let body = row().key("body").w_full().grow(1.0).min_h(0.0).pt(INSET).pb(INSET).instant_changes().children(side).child(frame(s, k, shown, right, content)).children(notes).children(edges).children(resize);
     // Under Settings: Tab doesn't walk into the toolbar and pages it covers.
@@ -1854,5 +1993,49 @@ mod tests {
         let (cx, cy) = rt.find("empty-canvas").expect("canvas");
         click(&mut rt, cx, cy);
         assert_eq!(rt.state.edit.ol.renaming, None, "clicking away must close bookmark rename");
+    }
+
+    /// #476: a clicked outline entry used to stay highlighted wherever the reader went next.
+    #[test]
+    fn outline_highlight_follows_the_page_after_a_click() {
+        use crate::edit::bookmarks::target;
+        let mut app = test_app_with_outline();
+        // A second entry on page 2, after Chapter 2.
+        let t = app.tab_mut().unwrap();
+        t.outline.insert(2, crate::tab::OutlineRow { depth: 0, title: "Aside".into(), page: Some(1), top: None, open: true, action: None });
+        t.ov.rebuild(&t.outline, false);
+        crate::outline::activate(&mut app, 1);
+        assert_eq!(app.tab().unwrap().view.vis.current, 1);
+        assert_eq!(target(&app), Some(1), "the clicked entry stays picked on its page");
+        app.pan(0.0, 900.0);
+        assert_eq!(app.tab().unwrap().view.vis.current, 2);
+        assert_eq!(target(&app), Some(3), "scrolled to page 3, its entry is highlighted");
+        app.go_to_page(1, None);
+        assert_eq!(target(&app), Some(2), "back on page 2, the latest entry there");
+    }
+
+    /// #474: the sidebar's panel was forgotten across restarts and documents.
+    #[test]
+    fn sidebar_panel_kept_across_sessions_and_documents() {
+        use crate::edit::{sync_panel, Panel};
+        let mut app = test_app_with_outline();
+        crate::edit::show_panel(&mut app, Panel::Outline);
+        let json = serde_json::to_string(&app.session()).expect("session");
+        let saved: crate::session::Session = serde_json::from_str(&json).expect("session read back");
+        assert_eq!(saved.sidebar_panel, "outline");
+        let old: crate::session::Session = serde_json::from_str(r#"{"version":1,"active":0,"sidebar":true,"tabs":[]}"#).expect("an older session");
+        assert_eq!(old.sidebar_panel, "");
+
+        let mut app = test_app_with_outline();
+        crate::edit::restore_panel(&mut app, &saved.sidebar_panel);
+        // A document without an outline: Pages for now, the preference kept.
+        let outline = std::mem::take(&mut app.tab_mut().unwrap().outline);
+        app.tab_mut().unwrap().outline_loaded = true;
+        sync_panel(&mut app);
+        assert_eq!((app.edit.panel, app.edit.preferred_panel), (Panel::Pages, Panel::Outline));
+        // One with an outline again: Outline comes back.
+        app.tab_mut().unwrap().outline = outline;
+        sync_panel(&mut app);
+        assert_eq!(app.edit.panel, Panel::Outline);
     }
 }

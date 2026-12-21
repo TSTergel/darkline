@@ -1,11 +1,12 @@
-//! Settings' pages besides Keyboard shortcuts: General, Appearance (theme colour, dark pages), Text
-//! recognition (Windows: its models), Troubleshooting (debug logs, the log file) and About.
+//! Settings' pages besides Keyboard shortcuts: General, Appearance (theme colour, tab position,
+//! dark pages), Text recognition (Windows: its models), Troubleshooting (debug logs, the log
+//! file) and About.
 
 use super::{Page, section, setting};
 use crate::app::App;
 use reader_i18n::t;
 use rune::{El, Tx, col, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch};
 use rune_theme_opencode::icons as ic;
 
 pub(super) const GENERAL: Page = Page { id: "general", title: t::general, icon: &ic::SLIDERS, shown: |_| true, view: general };
@@ -90,6 +91,22 @@ fn general(s: &App, k: &Kit) -> El {
     let mut rows = vec![setting(k, "language", t::language(), Some(t::language_about()), Some(language))];
     #[cfg(feature = "fs")]
     rows.extend(default_app(k));
+    // The browser reopens no tabs (session::load_web): the switch is where a launch does.
+    #[cfg(feature = "fs")]
+    rows.push(reopen(k));
+    rows.push(recent_files(k));
+    #[cfg(feature = "printing")]
+    {
+        use crate::print::Orientation;
+        let auto = Orientation::configured() == Orientation::Auto;
+        let switch = Switch::new(auto)
+            .label(t::print_auto_orientation())
+            .hide_label()
+            .on_toggle(move |_: &mut App| Orientation::set_auto(!auto))
+            .build(crate::chrome::switch_kit(k.dark))
+            .key("print-auto-orientation-switch");
+        rows.push(setting(k, "print-auto-orientation", t::print_auto_orientation(), None, Some(switch)));
+    }
     rows.push(settings_file(s, k));
     // Active content: document scripts, embedded audio/video, and interactive 3D (all on by default).
     let mut active = vec![crate::js::setting(s, k), crate::media::setting(s, k), crate::scene3d::setting(s, k)];
@@ -111,7 +128,49 @@ fn general(s: &App, k: &Kit) -> El {
         .child(crate::edit::stamping::settings(s, k))
 }
 
-fn appearance(_: &App, k: &Kit) -> El {
+/// Whether a launch brings back the tabs left open (session.rs).
+#[cfg(feature = "fs")]
+fn reopen(k: &Kit) -> El {
+    let on = crate::session::reopens();
+    let switch = Switch::new(on)
+        .label(t::settings_reopen())
+        .hide_label()
+        .on_toggle(move |s: &mut App| crate::session::set_reopens(s, !on))
+        .build(crate::chrome::switch_kit(k.dark))
+        .key("reopen-documents-switch");
+    setting(k, "reopen-documents", t::settings_reopen(), Some(t::settings_reopen_about()), Some(switch))
+}
+
+/// Whether the files closed last are kept and shown (recents.rs).
+fn recent_files(k: &Kit) -> El {
+    let on = crate::recents::enabled();
+    let switch = Switch::new(on)
+        .label(t::settings_recent_files())
+        .hide_label()
+        .on_toggle(move |s: &mut App| crate::recents::set_enabled(s, !on))
+        .build(crate::chrome::switch_kit(k.dark))
+        .key("recent-files-switch");
+    setting(k, "recent-files", t::settings_recent_files(), Some(t::settings_recent_files_about()), Some(switch))
+}
+
+/// Tabs across the top or down the side, a choice that applies at once.
+fn tab_position(s: &App, k: &Kit) -> El {
+    let labels = [t::tabs_on_top(), t::tabs_on_side()];
+    let side = usize::from(s.tab_layout.vertical);
+    let control = SegmentedControl::new(&labels, Some(side))
+        .fit()
+        .label(t::tab_position())
+        .on_pick(|s: &mut App, i, tx: &mut Tx| {
+            if (i == 1) != s.tab_layout.vertical {
+                crate::groups::toggle_vertical(s, tx);
+            }
+        })
+        .build(k)
+        .key("tab-position");
+    setting(k, "tab-position", t::tab_position(), None, Some(control))
+}
+
+fn appearance(s: &App, k: &Kit) -> El {
     let dark = crate::tab::default_page_theme() == reader_core::PageTheme::Night;
     let switch = Switch::new(dark)
         .flat()
@@ -124,7 +183,7 @@ fn appearance(_: &App, k: &Kit) -> El {
         .build(crate::chrome::switch_kit(k.dark))
         .key("dark-pages-switch");
     let pages = setting(k, "dark-pages", t::dark_pages_default(), Some(t::mobile_dark_pages_about()), Some(switch));
-    section(k, "appearance", None, vec![crate::theme_color::setting(k), pages])
+    section(k, "appearance", None, vec![crate::theme_color::setting(k), tab_position(s, k), pages])
 }
 
 /// The settings file: where it is, Show, Import… and Export…, and under it what in the file is
@@ -264,6 +323,9 @@ mod tests {
             assert!(rt.find("media-switch").is_some());
             assert!(rt.find("models-3d-switch").is_some());
             assert!(rt.find("open-3d-switch").is_none(), "auto-open hidden while 3D models are off");
+            // Beside them, the launch's and the recent files' switches (#529, #522).
+            assert_eq!(rt.find("reopen-documents-switch").is_some(), cfg!(feature = "fs"));
+            assert!(rt.find("recent-files-switch").is_some());
         });
     }
 }

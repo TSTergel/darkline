@@ -298,6 +298,8 @@ pub fn focus(s: &mut App, side: usize) {
     }
     s.reveal_tab = true;
     s.goto_open = false;
+    crate::edit::bookmarks::clear_selection(s);
+    crate::edit::sync_panel(s);
     // Find searches the focused document: one document keeps it open.
     if !same {
         s.search_open = false;
@@ -326,6 +328,8 @@ pub fn activated(s: &mut App, i: usize) -> bool {
         s.reveal_tab = true;
         s.search_open = false;
         s.goto_open = false;
+        crate::edit::bookmarks::clear_selection(s);
+        crate::edit::sync_panel(s);
         crate::tiles::let_go(s);
         arrange(s);
         s.mark_dirty();
@@ -438,7 +442,10 @@ pub fn adopt(s: &mut App, i: usize, focused: bool) {
     // Next to the left pane's tab.
     if let (Some(from), Some(at)) = (s.tabs.iter().position(|t| t.id == id), s.tabs.iter().position(|t| t.id == left)) {
         let to = if from > at { at + 1 } else { at };
-        s.move_tab(from, to);
+        // Pairing views must not implicitly move a document into another course.
+        if s.tabs[from].group == s.tabs[at].group {
+            s.reorder_tab(from, to);
+        }
     }
     if focused {
         swap(s);
@@ -636,8 +643,9 @@ pub fn swap_sides(s: &mut App) {
     if let Some([Some(l), Some(r)]) = s.split.as_ref().map(|sp| sp.sides)
         && let (Some(li), Some(ri)) = (s.tabs.iter().position(|t| t.id == l), s.tabs.iter().position(|t| t.id == r))
         && ri < li
+        && s.tabs[ri].group == s.tabs[li].group
     {
-        s.move_tab(ri, li);
+        s.reorder_tab(ri, li);
     }
     arrange(s);
     s.mark_dirty();

@@ -1,9 +1,36 @@
 //! Open tabs, each tab's page and zoom, saved off the UI thread and restored on launch.
 
+use reader_core::tabs::{TabGroup, TabLayout};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const VERSION: u32 = 1;
+
+/// Settings ▸ General: whether a launch brings back the tabs left open (on by default).
+const REOPEN: &str = "reopen-documents";
+
+pub fn reopens() -> bool {
+    crate::config::switch(REOPEN).unwrap_or(true)
+}
+
+/// The switch turned: the session saved again, with the tabs or without them.
+pub fn set_reopens(s: &mut crate::app::App, on: bool) {
+    crate::config::set(REOPEN, (!on).then_some(false));
+    s.mark_dirty();
+}
+
+/// The saved session as a launch uses it: without its tabs (nor their split) when they don't
+/// reopen, and without the files closed last when none are kept. Unsaved changes don't live
+/// here: a crash's are offered back from their journals either way (recovery.rs).
+pub fn for_launch(mut s: Session) -> Session {
+    if !reopens() {
+        (s.tabs, s.split, s.active) = (Vec::new(), None, 0);
+    }
+    if !crate::recents::enabled() {
+        (s.recent, s.recent_meta) = (Vec::new(), Vec::new());
+    }
+    s
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTab {
@@ -25,6 +52,9 @@ pub struct SavedTab {
     pub cover: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r2l: Option<bool>,
+    /// The tab group it belongs to, if any (`Session::tab_groups`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
     /// The second view of a document split against itself (`Session::split`): its camera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second: Option<Box<SavedTab>>,
@@ -50,6 +80,10 @@ fn one() -> u8 {
     1
 }
 
+fn tab_layout_default(l: &TabLayout) -> bool {
+    *l == TabLayout::default()
+}
+
 fn is_one(n: &u8) -> bool {
     *n == 1
 }
@@ -66,6 +100,9 @@ pub struct Session {
     pub version: u32,
     pub active: usize,
     pub sidebar: bool,
+    /// The sidebar panel the reader prefers (`"outline"`, `"layers"`, or empty for Pages).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sidebar_panel: String,
     pub tabs: Vec<SavedTab>,
     /// Files closed most recently, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -88,6 +125,12 @@ pub struct Session {
     /// The Settings page last open (its id), opened first next time.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+    /// The tab strip's layout (vertical or horizontal tabs, the rail's width and pinning).
+    #[serde(default, skip_serializing_if = "tab_layout_default")]
+    pub tab_layout: TabLayout,
+    /// The tab groups, in the order they were made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_groups: Vec<TabGroup>,
     /// The window as it was left: it opens there again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<SavedWindow>,
@@ -207,28 +250,48 @@ pub fn save(state_dir: &Path, s: &Session) -> std::io::Result<()> {
     reader_core::private::write(&file(state_dir), &serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?)
 }
 
+/// The saved session for a launch (`for_launch`). One that still keeps what the settings now say
+/// not to (turned off in a settings file edited or copied while the app was closed) is written
+/// again without it rather than left on disk until the next save: here, before any later save
+/// could be overtaken by it, and only that once (a few kilobytes).
+pub fn load_for_launch(state_dir: &Path) -> Option<Session> {
+    let s = load(state_dir)?;
+    let stale = (!reopens() && (!s.tabs.is_empty() || s.split.is_some())) || (!crate::recents::enabled() && (!s.recent.is_empty() || !s.recent_meta.is_empty()));
+    let s = for_launch(s);
+    if stale {
+        save_or_log(state_dir, &s);
+    }
+    Some(s)
+}
+
 pub fn save_or_log(state_dir: &Path, s: &Session) {
     if let Err(e) = save(state_dir, s) {
         tracing::warn!("can't save the session in {}: {e}", state_dir.display());
     }
 }
 
-/// Browser-only UI flags from the session (`sidebar`, `sync_two`, `settings_page`). Never stores
-/// documents, file paths, recent files, tabs, outline folds or reading-mode document lists.
+/// Browser-only UI flags from the session (`sidebar`, `sidebar_panel`, `sync_two`,
+/// `settings_page`, `tab_layout`). Never stores documents, file paths, recent files, tabs, tab
+/// groups, outline folds or reading-mode document lists.
 #[cfg(target_arch = "wasm32")]
-static LAST_WEB_UI: std::sync::Mutex<Option<(bool, bool, String)>> = std::sync::Mutex::new(None);
+type WebUi = (bool, String, bool, String, TabLayout);
+
+#[cfg(target_arch = "wasm32")]
+static LAST_WEB_UI: std::sync::Mutex<Option<WebUi>> = std::sync::Mutex::new(None);
 
 #[cfg(target_arch = "wasm32")]
 pub fn load_web() -> Option<Session> {
     let st = crate::config::state();
     let sidebar = st.get::<bool>("sidebar").unwrap_or(false);
+    let sidebar_panel = st.get::<String>("sidebar_panel").unwrap_or_default();
     let sync_two = st.get::<bool>("sync_two").unwrap_or(false);
     let settings_page = st.get::<String>("settings_page").unwrap_or_default();
-    *LAST_WEB_UI.lock().unwrap_or_else(|e| e.into_inner()) = Some((sidebar, sync_two, settings_page.clone()));
-    if !sidebar && !sync_two && settings_page.is_empty() {
+    let tab_layout = st.get::<TabLayout>("tab_layout").unwrap_or_default();
+    *LAST_WEB_UI.lock().unwrap_or_else(|e| e.into_inner()) = Some((sidebar, sidebar_panel.clone(), sync_two, settings_page.clone(), tab_layout));
+    if !sidebar && sidebar_panel.is_empty() && !sync_two && settings_page.is_empty() && tab_layout == TabLayout::default() {
         return None;
     }
-    Some(Session { version: VERSION, sidebar, sync_two, settings_page, ..Default::default() })
+    Some(Session { version: VERSION, sidebar, sidebar_panel, sync_two, settings_page, tab_layout, ..Default::default() })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -236,11 +299,11 @@ pub fn load_web() -> Option<Session> {
     None
 }
 
-/// Persists only the three non-document UI flags in the browser when one of them actually changed,
+/// Persists only the non-document UI flags in the browser when one of them actually changed,
 /// so scrolling or zooming a document never touches `localStorage`.
 #[cfg(target_arch = "wasm32")]
-pub fn save_web_ui(sidebar: bool, sync_two: bool, settings_page: String) {
-    let next = (sidebar, sync_two, settings_page);
+pub fn save_web_ui(sidebar: bool, sidebar_panel: String, sync_two: bool, settings_page: String, tab_layout: TabLayout) {
+    let next = (sidebar, sidebar_panel, sync_two, settings_page, tab_layout);
     let prev = {
         let mut last = LAST_WEB_UI.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_ref() == Some(&next) {
@@ -253,15 +316,21 @@ pub fn save_web_ui(sidebar: bool, sync_two: bool, settings_page: String) {
         let _ = st.set("sidebar", &next.0);
     }
     if prev.as_ref().is_none_or(|p| p.1 != next.1) {
-        let _ = st.set("sync_two", &next.1);
+        let _ = st.set("sidebar_panel", &next.1);
     }
     if prev.as_ref().is_none_or(|p| p.2 != next.2) {
-        let _ = st.set("settings_page", &next.2);
+        let _ = st.set("sync_two", &next.2);
+    }
+    if prev.as_ref().is_none_or(|p| p.3 != next.3) {
+        let _ = st.set("settings_page", &next.3);
+    }
+    if prev.as_ref().is_none_or(|p| p.4 != next.4) {
+        let _ = st.set("tab_layout", &next.4);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_web_ui(_sidebar: bool, _sync_two: bool, _settings_page: String) {}
+pub fn save_web_ui(_sidebar: bool, _sidebar_panel: String, _sync_two: bool, _settings_page: String, _tab_layout: TabLayout) {}
 
 // Its one test plants a Unix symlink.
 #[cfg(all(test, unix))]
@@ -294,6 +363,26 @@ mod layout_tests {
 #[cfg(test)]
 mod saved_tests {
     use super::*;
+
+    /// #522, #529: a session saved before the switches were turned off (in a settings file
+    /// edited while the app was closed) loses the recent files and tabs on disk at the launch,
+    /// not only on screen.
+    #[test]
+    fn a_launch_with_the_switches_off_scrubs_the_saved_session() {
+        let state = std::env::temp_dir().join(format!("reader-session-scrub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let old = Session { version: VERSION, tabs: vec![SavedTab { path: "/a.pdf".into(), ..Default::default() }], recent: vec!["/b.pdf".into()], ..Default::default() };
+        save(&state, &old).unwrap();
+        crate::config::with_test("version = 1\n", || assert_eq!(load_for_launch(&state), Some(old.clone())));
+        assert_eq!(load(&state), Some(old), "the defaults rewrote the session");
+        crate::config::with_test("version = 1\nreopen-documents = false\nrecent-files = false\n", || {
+            let s = load_for_launch(&state).unwrap();
+            assert!(s.tabs.is_empty() && s.recent.is_empty());
+        });
+        let on_disk = load(&state).unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+        assert!(on_disk.tabs.is_empty() && on_disk.recent.is_empty());
+    }
 
     fn tab(per_row: u8, per_row_locked: bool) -> SavedTab {
         SavedTab { per_row, per_row_locked, zoom: 0.25, ..Default::default() }
